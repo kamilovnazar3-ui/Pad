@@ -278,51 +278,6 @@ static void buildUI(UIWindow *win) {
 
     [gOv addSubview:gPanel]; [win addSubview:gOv]; applyCfg();
 }
-
-static void reconnectPad(void) {
-    if (@available(iOS 15.0, *)) {
-        installHooks();
-        if (!gVC) {
-            GCVirtualControllerConfiguration *cfg = [[GCVirtualControllerConfiguration alloc] init];
-            cfg.elements = [NSSet setWithObjects:GCInputDirectionPad, GCInputRightThumbstick, GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY, GCInputLeftShoulder, GCInputRightShoulder, GCInputLeftTrigger, GCInputRightTrigger, nil];
-            gVC = [[GCVirtualController alloc] initWithConfiguration:cfg];
-            [gVC connectWithReplyHandler:^(NSError *e) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-                        if ([s isKindOfClass:[UIWindowScene class]]) {
-                            for (UIWindow *w in ((UIWindowScene *)s).windows) {
-                                if ([NSStringFromClass([w class]) containsString:@"GCController"]) { w.hidden = YES; w.userInteractionEnabled = NO; }
-                            }
-                        }
-                    }
-                });
-            }];
-        }
-        UIWindow *tw = nil;
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]] && s.activationState == UISceneActivationStateForegroundActive) {
-                for (UIWindow *w in ((UIWindowScene *)s).windows) {
-                    if (!w.hidden && ![NSStringFromClass([w class]) containsString:@"GCController"]) { tw = w; break; }
-                }
-            }
-        }
-        if (tw) {
-            if (gOv && gOv.superview != tw) { [gOv removeFromSuperview]; gOv = nil; }
-            buildUI(tw); [tw bringSubviewToFront:gOv];
-        }
-    }
-}
-
-@interface PadLoader : NSObject
-@end
-@implementation PadLoader
-+(void)load {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ reconnectPad(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ reconnectPad(); });
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) { reconnectPad(); }];
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) { reconnectPad(); }];
-}
-@end
 static void reconnectPad(void) {
     if (@available(iOS 15.0, *)) {
         installHooks();
@@ -370,3 +325,4 @@ static void reconnectPad(void) {
     });
 }
 @end
+
