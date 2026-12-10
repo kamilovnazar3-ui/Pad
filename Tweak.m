@@ -50,13 +50,6 @@ static BOOL gVCConnected;
 static GCVirtualController *gDpadVC;
 static BOOL gDpadVCConnecting;
 static BOOL gDpadVCConnected;
-static BOOL gDpadAttempted;
-static GCControllerDirectionPad *gMergedDpadElement;
-static BOOL gControllerMergeHooksInstalled;
-static IMP gOriginalControllersIMP;
-static IMP gOriginalCurrentIMP;
-static IMP gOriginalExtendedDpadIMP;
-static IMP gOriginalGamepadDpadIMP;
 static NSMutableDictionary<NSString *, NSHashTable<PadItem *> *> *gButtonOwners;
 static NSMutableDictionary<NSString *, PadItem *> *gStickOwners;
 static NSMutableDictionary<NSString *, NSValue *> *gStickPositions;
@@ -75,69 +68,6 @@ static void PadVCSetButton(GCVirtualController *vc, CGFloat value, NSString *ele
     if (@available(iOS 17.0, *)) {
         [vc setValue:value forButtonElement:element];
     }
-}
-
-// The system cannot put GCInputDirectionPad and GCInputLeftThumbstick in one
-// GCVirtualController configuration. We therefore keep two virtual devices,
-// but expose only the main one to the game and forward its dpad accessor to
-// the live D-pad element owned by the secondary device.
-static NSArray<GCController *> *PadMergedControllers(id self, SEL _cmd) {
-    NSArray<GCController *> *all = ((NSArray<GCController *> *(*)(id, SEL))gOriginalControllersIMP)(self, _cmd);
-    GCController *dpadController = (gDpadVCConnected ? gDpadVC.controller : nil);
-    if (!dpadController || all.count == 0) return all;
-    NSMutableArray<GCController *> *visible = [NSMutableArray arrayWithCapacity:all.count];
-    for (GCController *controller in all) {
-        if (controller != dpadController) [visible addObject:controller];
-    }
-    return visible;
-}
-
-static GCController *PadMergedCurrent(id self, SEL _cmd) {
-    if (gVCConnected && gVC.controller) return gVC.controller;
-    return ((GCController *(*)(id, SEL))gOriginalCurrentIMP)(self, _cmd);
-}
-
-static GCControllerDirectionPad *PadMergedExtendedDpad(id self, SEL _cmd) {
-    GCControllerDirectionPad *(*original)(id, SEL) = (GCControllerDirectionPad *(*)(id, SEL))gOriginalExtendedDpadIMP;
-    GCControllerDirectionPad *own = original(self, _cmd);
-    if (gVCConnected && gVC.controller && gDpadVCConnected && gMergedDpadElement &&
-        (gVC.controller.extendedGamepad == self || gVC.controller.gamepad == self)) {
-        return gMergedDpadElement;
-    }
-    return own;
-}
-
-static GCControllerDirectionPad *PadMergedGamepadDpad(id self, SEL _cmd) {
-    GCControllerDirectionPad *(*original)(id, SEL) = (GCControllerDirectionPad *(*)(id, SEL))gOriginalGamepadDpadIMP;
-    GCControllerDirectionPad *own = original(self, _cmd);
-    if (gVCConnected && gVC.controller && gDpadVCConnected && gMergedDpadElement &&
-        gVC.controller.gamepad == self) {
-        return gMergedDpadElement;
-    }
-    return own;
-}
-
-static void PadInstallControllerMergeHooks(void) {
-    if (gControllerMergeHooksInstalled) return;
-    Method controllersMethod = class_getClassMethod(GCController.class, @selector(controllers));
-    Method currentMethod = class_getClassMethod(GCController.class, @selector(current));
-    Method dpadMethod = class_getInstanceMethod(GCExtendedGamepad.class, @selector(dpad));
-    Method gamepadDpadMethod = class_getInstanceMethod(GCGamepad.class, @selector(dpad));
-    if (!controllersMethod || !currentMethod || !dpadMethod || !gamepadDpadMethod) {
-        NSLog(@"[Pad] Controller merge hooks unavailable; keeping standard controller behavior");
-        return;
-    }
-    gOriginalControllersIMP = method_setImplementation(controllersMethod, (IMP)PadMergedControllers);
-    gOriginalCurrentIMP = method_setImplementation(currentMethod, (IMP)PadMergedCurrent);
-    gOriginalExtendedDpadIMP = method_setImplementation(dpadMethod, (IMP)PadMergedExtendedDpad);
-    if (gamepadDpadMethod == dpadMethod) {
-        gOriginalGamepadDpadIMP = gOriginalExtendedDpadIMP;
-    } else {
-        gOriginalGamepadDpadIMP = method_setImplementation(gamepadDpadMethod, (IMP)PadMergedGamepadDpad);
-    }
-    gControllerMergeHooksInstalled = (gOriginalControllersIMP && gOriginalCurrentIMP &&
-                                      gOriginalExtendedDpadIMP && gOriginalGamepadDpadIMP);
-    NSLog(@"[Pad] Controller merge hooks %@", gControllerMergeHooksInstalled ? @"installed" : @"failed");
 }
 
 static NSString *ButtonElementForKey(NSString *key) {
@@ -555,57 +485,40 @@ static void ConnectMainVirtualController(void) {
 }
 
 static void ConnectDpadVirtualController(void) {
-    if (gDpadVC || gDpadVCConnecting || gDpadAttempted) return;
+    if (gDpadVC || gDpadVCConnecting) return;
 
-    // D-pad plus RIGHT stick forces an extended-gamepad profile. The right
-    // stick on this secondary device is unused; the main controller owns both
-    // real sticks. Do not add GCInputLeftThumbstick here: Apple drops the D-pad.
+    // A separate D-pad-only controller is required by GCVirtualController.
     GCVirtualController *candidate=CreateVirtualController(
-        [NSSet setWithObjects:GCInputDirectionPad, GCInputRightThumbstick, nil], @"D-pad controller");
-    if (!candidate) {
-        gDpadAttempted=YES;
-        ConnectMainVirtualController();
-        return;
-    }
+        [NSSet setWithObject:GCInputDirectionPad], @"D-pad controller");
+    if (!candidate) return;
 
     gDpadVC=candidate;
     gDpadVCConnecting=YES;
     [candidate connectWithReplyHandler:^(NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             gDpadVCConnecting=NO;
-            gDpadAttempted=YES;
             if (gDpadVC != candidate) return;
             gDpadVCConnected=(err==nil && candidate.controller!=nil);
-            if (gDpadVCConnected) {
-                candidate.controller.playerIndex = GCControllerPlayerIndex1;
-                gMergedDpadElement = candidate.controller.extendedGamepad.dpad;
-                if (!gMergedDpadElement && candidate.controller.microGamepad)
-                    gMergedDpadElement = candidate.controller.microGamepad.dpad;
-            }
+            if (gDpadVCConnected) candidate.controller.playerIndex = GCControllerPlayerIndex1;
             if (gVCConnected && gVC.controller) gVC.controller.playerIndex = GCControllerPlayerIndex1;
             if (!gDpadVCConnected) {
                 NSLog(@"[Pad] D-pad controller connect failed: %@", err);
                 [candidate disconnect];
                 gDpadVC=nil;
             } else {
-                NSLog(@"[Pad] D-pad controller connected; extendedDpad=%@ mergedElement=%@",
-                      candidate.controller.extendedGamepad.dpad ? @"YES" : @"NO",
-                      gMergedDpadElement ? @"YES" : @"NO");
+                NSLog(@"[Pad] D-pad controller connected; controllers=%lu playerIndex=%ld main=%ld",
+                      (unsigned long)GCController.controllers.count,
+                      (long)candidate.controller.playerIndex,
+                      (long)(gVC.controller ? gVC.controller.playerIndex : -1));
                 PadUpdateDpad();
             }
-            // D-pad must exist before the main controller is exposed to the game,
-            // otherwise the game may cache the main controller's unused D-pad.
-            ConnectMainVirtualController();
         });
     }];
 }
 
 static void SetupVC(void) {
-    if (!gDpadVC && !gDpadVCConnecting && !gDpadAttempted) {
-        ConnectDpadVirtualController();
-        return;
-    }
-    if (gDpadAttempted && !gVC && !gVCConnecting) ConnectMainVirtualController();
+    ConnectMainVirtualController();
+    ConnectDpadVirtualController();
 }
 
 #pragma mark - Overlay
@@ -642,13 +555,12 @@ static void Tick(void) {
 __attribute__((constructor)) static void PadInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         gButtonOwners=[NSMutableDictionary new]; gStickOwners=[NSMutableDictionary new]; gStickPositions=[NSMutableDictionary new];
-        PadInstallControllerMergeHooks();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             Tick();
             NSTimer *timer=[NSTimer timerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t){ Tick(); }];
             [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
             NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
-            void (^again)(NSNotification *)=^(NSNotification *n){ if (!gDpadVCConnected && !gDpadVCConnecting) gDpadAttempted=NO; Tick(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{Tick();}); };
+            void (^again)(NSNotification *)=^(NSNotification *n){ Tick(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{Tick();}); };
             [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:again];
             [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:again];
             [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){ PadForceReleaseAll(); }];
@@ -658,12 +570,7 @@ __attribute__((constructor)) static void PadInit(void) {
                     gVCConnected=NO; gVC=nil; gVCConnecting=NO;
                 }
                 if (gDpadVC && gone==gDpadVC.controller) {
-                    gDpadVCConnected=NO; gDpadVC=nil; gDpadVCConnecting=NO; gDpadAttempted=NO; gMergedDpadElement=nil;
-                    if (gVC) {
-                        GCVirtualController *oldMain=gVC;
-                        gVC=nil; gVCConnected=NO; gVCConnecting=NO;
-                        [oldMain disconnect];
-                    }
+                    gDpadVCConnected=NO; gDpadVC=nil; gDpadVCConnecting=NO;
                 }
                 PadForceReleaseAll(); SetupVC();
             }];
