@@ -1,186 +1,93 @@
-// Tweak.m — кастомный сенсорный оверлей для GTA 4 (iOS, arm64, ARC, iOS 15+)
-// Сборка: -fobjc-arc -miphoneos-version-min=15.0 -weak_framework GameController
-
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-// Apple-контроллер падает на Menu/Options/L3/R3 в cfg.elements.
-// 0 = безопасный набор (по умолчанию). 1 = пробуем расширенный, при исключении откат на безопасный.
-#define TRY_EXTENDED_ELEMENTS 0
-
 static NSString *const kLayoutKey = @"PadLayoutV2";
 
-@class PadItem, PadPassView;
+@class PadItem;
+
+@interface PadPassView : UIView
+@property (nonatomic, strong) NSMutableArray<PadItem *> *items;
+@property (nonatomic, strong) UIButton *gear;
+@property (nonatomic, strong) UISwitch *editSw;
+@property (nonatomic, strong) UISlider *sizeSl, *alphaSl;
+@property (nonatomic, strong) UIButton *typeBtn;
+@property (nonatomic) NSInteger typeIdx;
+- (void)refreshSelection;
+@end
+
 static PadPassView *gRoot;
 static UIView *gPanel;
 static BOOL gEdit;
 static PadItem *gSel;
 
 static GCVirtualController *gVC;
-static GCExtendedGamepad *gPad;
-static BOOL gRegistered;
+static NSMutableDictionary<NSString *, NSHashTable<PadItem *> *> *gButtonOwners;
+static NSMutableDictionary<NSString *, PadItem *> *gStickOwners;
 
-static NSObject *gLock;
-static NSMutableDictionary<NSString *, NSNumber *> *gState;  // значения-подмены по ключам
-static NSMutableDictionary<NSString *, id> *gElems;          // ключ -> элемент GC
-static NSMapTable *gElemKeys;                                // элемент -> ключ (по указателю)
+#pragma mark - Ввод через публичный API GCVirtualController
 
-#pragma mark - Подмена value / isPressed
+static NSString *ButtonElementForKey(NSString *key) {
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"A": GCInputButtonA, @"B": GCInputButtonB,
+            @"X": GCInputButtonX, @"Y": GCInputButtonY,
+            @"L1": GCInputLeftShoulder, @"R1": GCInputRightShoulder,
+            @"L2": GCInputLeftTrigger, @"R2": GCInputRightTrigger
+        };
+    });
+    return map[key];
+}
 
-static float (*o_btnValue)(id, SEL);
-static BOOL (*o_btnPressed)(id, SEL);
-static float (*o_axisValue)(id, SEL);
+static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
+    NSString *element = ButtonElementForKey(key);
+    if (!element || !gVC || !owner) return;
 
-static NSNumber *Override(id el) {
-    @synchronized (gLock) {
-        NSString *k = [gElemKeys objectForKey:el];
-        return k ? gState[k] : nil;
+    NSHashTable<PadItem *> *owners = gButtonOwners[key];
+    if (!owners) {
+        owners = [NSHashTable hashTableWithOptions:
+                  (NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory)];
+        gButtonOwners[key] = owners;
     }
-}
-static float h_btnValue(id self, SEL _cmd) {
-    NSNumber *n = Override(self);
-    return n ? n.floatValue : o_btnValue(self, _cmd);
-}
-static BOOL h_btnPressed(id self, SEL _cmd) {
-    NSNumber *n = Override(self);
-    return n ? (n.floatValue >= 0.5f) : o_btnPressed(self, _cmd);
-}
-static float h_axisValue(id self, SEL _cmd) {
-    NSNumber *n = Override(self);
-    return n ? n.floatValue : o_axisValue(self, _cmd);
+
+    if (down) [owners addObject:owner];
+    else [owners removeObject:owner];
+
+    [gVC setValue:(owners.allObjects.count ? 1.0 : 0.0) forButtonElement:element];
 }
 
-static void HookMethod(Class c, SEL s, IMP newImp, IMP *orig) {
-    Method m = class_getInstanceMethod(c, s);
-    if (!m) return;
-    IMP cur = method_getImplementation(m);
-    if (cur == newImp) return;
-    if (*orig && *orig != cur) {
-        NSLog(@"[Pad] skip hook %@ on %@ (other original IMP)", NSStringFromSelector(s), NSStringFromClass(c));
-        return;
-    }
-    *orig = cur;
-    method_setImplementation(m, newImp);
+static void PadSetStickForOwner(PadItem *owner, BOOL left, float x, float y) {
+    if (!gVC || !owner) return;
+    NSString *key = left ? @"LS" : @"RS";
+    NSString *element = left ? GCInputLeftThumbstick : GCInputRightThumbstick;
+    gStickOwners[key] = owner;
+    [gVC setPosition:CGPointMake(0.5 + (x * 0.5), 0.5 - (y * 0.5))
+               forDirectionPadElement:element];
 }
 
-static void Reg(NSString *key, id el) {
-    if (!el) { NSLog(@"[Pad] element %@ is nil on this controller", key); return; }
-    @synchronized (gLock) {
-        gElems[key] = el;
-        [gElemKeys setObject:key forKey:el];
-    }
-    Class c = [el class];
-    if ([el isKindOfClass:[GCControllerButtonInput class]]) {
-        HookMethod(c, @selector(value), (IMP)h_btnValue, (IMP *)&o_btnValue);
-        HookMethod(c, @selector(isPressed), (IMP)h_btnPressed, (IMP *)&o_btnPressed);
-    } else if ([el isKindOfClass:[GCControllerAxisInput class]]) {
-        HookMethod(c, @selector(value), (IMP)h_axisValue, (IMP *)&o_axisValue);
-    }
-}
-
-static void TryRegister(void) {
-    if (gRegistered || !gVC) return;
-    GCExtendedGamepad *p = gVC.controller.extendedGamepad;
-    if (!p) return;
-    gPad = p;
-    Reg(@"A", p.buttonA); Reg(@"B", p.buttonB); Reg(@"X", p.buttonX); Reg(@"Y", p.buttonY);
-    Reg(@"L1", p.leftShoulder); Reg(@"R1", p.rightShoulder);
-    Reg(@"L2", p.leftTrigger);  Reg(@"R2", p.rightTrigger);
-    Reg(@"L3", p.leftThumbstickButton); Reg(@"R3", p.rightThumbstickButton);
-    Reg(@"MENU", p.buttonMenu); Reg(@"OPT", p.buttonOptions);
-    Reg(@"DU", p.dpad.up); Reg(@"DD", p.dpad.down); Reg(@"DL", p.dpad.left); Reg(@"DR", p.dpad.right);
-    Reg(@"DPX", p.dpad.xAxis); Reg(@"DPY", p.dpad.yAxis);
-    Reg(@"LSX", p.leftThumbstick.xAxis);  Reg(@"LSY", p.leftThumbstick.yAxis);
-    Reg(@"RSX", p.rightThumbstick.xAxis); Reg(@"RSY", p.rightThumbstick.yAxis);
-    Reg(@"LU", p.leftThumbstick.up);  Reg(@"LD", p.leftThumbstick.down);
-    Reg(@"LL", p.leftThumbstick.left); Reg(@"LR", p.leftThumbstick.right);
-    Reg(@"RU", p.rightThumbstick.up);  Reg(@"RD", p.rightThumbstick.down);
-    Reg(@"RL", p.rightThumbstick.left); Reg(@"RR", p.rightThumbstick.right);
-    gRegistered = YES;
-    NSLog(@"[Pad] gamepad elements registered");
-}
-
-#pragma mark - Состояние и принудительный вызов коллбэков
-
-static id ElemFor(NSString *k) { @synchronized (gLock) { return gElems[k]; } }
-static float StateVal(NSString *k) { @synchronized (gLock) { return gState[k].floatValue; } }
-static float SetState(NSString *k, float v) {
-    @synchronized (gLock) {
-        NSNumber *o = gState[k];
-        gState[k] = @(v);
-        return o ? o.floatValue : 0.0f;
-    }
-}
-
-static void FirePad(GCControllerElement *el) {
-    GCExtendedGamepad *p = gPad;
-    if (p && p.valueChangedHandler) p.valueChangedHandler(p, el);
-}
-
-static void FireKey(NSString *k, float old, float v) {
-    if (old == v) return;
-    id el = ElemFor(k);
-    if (!el) return;
-    if ([el isKindOfClass:[GCControllerButtonInput class]]) {
-        GCControllerButtonInput *b = el;
-        BOOL pr = v >= 0.5f, was = old >= 0.5f;
-        if (b.valueChangedHandler) b.valueChangedHandler(b, v, pr);
-        if (pr != was && b.pressedChangedHandler) b.pressedChangedHandler(b, v, pr);
-        FirePad(b);
-    } else if ([el isKindOfClass:[GCControllerAxisInput class]]) {
-        GCControllerAxisInput *a = el;
-        if (a.valueChangedHandler) a.valueChangedHandler(a, v);
-        FirePad(a);
-    }
-}
-
-static void PadSetStick(BOOL left, float x, float y) {
-    NSString *p = left ? @"L" : @"R";
-    NSArray<NSString *> *ks = @[[p stringByAppendingString:@"SX"], [p stringByAppendingString:@"SY"],
-                                [p stringByAppendingString:@"U"],  [p stringByAppendingString:@"D"],
-                                [p stringByAppendingString:@"L"],  [p stringByAppendingString:@"R"]];
-    float vs[6] = { x, y, fmaxf(0, y), fmaxf(0, -y), fmaxf(0, -x), fmaxf(0, x) };
-    float olds[6];
-    for (int i = 0; i < 6; i++) olds[i] = SetState(ks[i], vs[i]);
-    for (int i = 0; i < 6; i++) FireKey(ks[i], olds[i], vs[i]);
-    if (olds[0] != x || olds[1] != y) {
-        GCControllerDirectionPad *d = left ? gPad.leftThumbstick : gPad.rightThumbstick;
-        if (d && d.valueChangedHandler) d.valueChangedHandler(d, x, y);
-        if (d) FirePad(d);
-    }
-}
-
-static void PadSetButton(NSString *key, float v) {
-    float o = SetState(key, v);
-    FireKey(key, o, v);
-    if ([@[@"DU", @"DD", @"DL", @"DR"] containsObject:key]) {
-        float x = StateVal(@"DR") - StateVal(@"DL");
-        float y = StateVal(@"DU") - StateVal(@"DD");
-        float ox = SetState(@"DPX", x), oy = SetState(@"DPY", y);
-        FireKey(@"DPX", ox, x);
-        FireKey(@"DPY", oy, y);
-        if (ox != x || oy != y) {
-            GCControllerDirectionPad *d = gPad.dpad;
-            if (d && d.valueChangedHandler) d.valueChangedHandler(d, x, y);
-            if (d) FirePad(d);
-        }
-    }
+static void PadReleaseStickForOwner(PadItem *owner, BOOL left) {
+    if (!gVC || !owner) return;
+    NSString *key = left ? @"LS" : @"RS";
+    if (gStickOwners[key] != owner) return;
+    [gStickOwners removeObjectForKey:key];
+    NSString *element = left ? GCInputLeftThumbstick : GCInputRightThumbstick;
+    [gVC setPosition:CGPointMake(0.5, 0.5) forDirectionPadElement:element];
 }
 
 #pragma mark - Данные раскладки
 
 static NSArray<NSString *> *AllKeys(void) {
-    return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"L3", @"R3",
-             @"MENU", @"OPT", @"DU", @"DD", @"DL", @"DR", @"LS", @"RS"];
+    return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"LS", @"RS"];
 }
 static NSString *PadLabel(NSString *k) {
     static NSDictionary *m;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        m = @{@"DU": @"▲", @"DD": @"▼", @"DL": @"◀", @"DR": @"▶", @"MENU": @"MENU", @"OPT": @"OPT"};
+        m = @{};
     });
     return m[k] ?: k;
 }
@@ -191,6 +98,7 @@ static NSString *PadLabel(NSString *k) {
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic) CGFloat fx, fy, diameter, opac;
 @property (nonatomic, strong) UITouch *activeTouch;
+@property (nonatomic) BOOL inputActive;
 @property (nonatomic, strong) UIView *knob;
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic) CGPoint grab;
@@ -199,6 +107,9 @@ static NSString *PadLabel(NSString *k) {
 - (void)applyStyle;
 - (void)releaseInput;
 - (void)setSel:(BOOL)s;
+- (void)setPressedUI:(BOOL)p;
+- (void)updateStick:(UITouch *)t;
+- (UITouch *)myTouch:(NSSet<UITouch *> *)touches;
 @end
 
 @implementation PadItem
@@ -259,14 +170,17 @@ static NSString *PadLabel(NSString *k) {
 }
 
 - (void)releaseInput {
-    if (!_activeTouch && !gRegistered) return;
+    BOOL wasActive = _inputActive;
+    _inputActive = NO;
     _activeTouch = nil;
+    if (!wasActive) return;
+
     if ([self isStick]) {
         _knob.center = CGPointMake(_diameter / 2, _diameter / 2);
-        PadSetStick([_key isEqualToString:@"LS"], 0, 0);
+        PadReleaseStickForOwner(self, [_key isEqualToString:@"LS"]);
     } else {
         [self setPressedUI:NO];
-        PadSetButton(_key, 0);
+        PadSetButtonForOwner(self, _key, NO);
     }
 }
 
@@ -279,7 +193,7 @@ static NSString *PadLabel(NSString *k) {
     _knob.center = CGPointMake(r + dx, r + dy);
     float x = dx / r, y = -dy / r;
     if (hypotf(x, y) < 0.06f) { x = 0; y = 0; }
-    PadSetStick([_key isEqualToString:@"LS"], x, y);
+    PadSetStickForOwner(self, [_key isEqualToString:@"LS"], x, y);
 }
 
 - (UITouch *)myTouch:(NSSet<UITouch *> *)touches {
@@ -298,10 +212,12 @@ static NSString *PadLabel(NSString *k) {
         _grab = CGPointMake(p.x - self.center.x, p.y - self.center.y);
         [gRoot refreshSelection];
     } else if ([self isStick]) {
+        _inputActive = YES;
         [self updateStick:t];
     } else {
+        _inputActive = YES;
         [self setPressedUI:YES];
-        PadSetButton(_key, 1.0f);
+        PadSetButtonForOwner(self, _key, YES);
     }
 }
 
@@ -334,16 +250,6 @@ static NSString *PadLabel(NSString *k) {
 @end
 
 #pragma mark - PadPassView (корневой контейнер + панель настроек gPanel)
-
-@interface PadPassView : UIView
-@property (nonatomic, strong) NSMutableArray<PadItem *> *items;
-@property (nonatomic, strong) UIButton *gear;
-@property (nonatomic, strong) UISwitch *editSw;
-@property (nonatomic, strong) UISlider *sizeSl, *alphaSl;
-@property (nonatomic, strong) UIButton *typeBtn;
-@property (nonatomic) NSInteger typeIdx;
-- (void)refreshSelection;
-@end
 
 @implementation PadPassView
 
@@ -461,6 +367,10 @@ static NSString *PadLabel(NSString *k) {
 }
 
 - (PadItem *)addKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a {
+    if ([k isEqualToString:@"LS"] || [k isEqualToString:@"RS"]) {
+        for (PadItem *existing in _items)
+            if ([existing.key isEqualToString:k]) return existing;
+    }
     PadItem *it = [[PadItem alloc] initWithKey:k fx:fx fy:fy size:s alpha:a];
     [_items addObject:it];
     [self insertSubview:it belowSubview:_gear];
@@ -512,10 +422,6 @@ static NSString *PadLabel(NSString *k) {
     [self addKey:@"L1"   fx:0.06 fy:0.25 size:54 alpha:0.6];
     [self addKey:@"R2"   fx:0.94 fy:0.10 size:54 alpha:0.6];
     [self addKey:@"R1"   fx:0.94 fy:0.25 size:54 alpha:0.6];
-    [self addKey:@"MENU" fx:0.40 fy:0.13 size:46 alpha:0.6];
-    [self addKey:@"OPT"  fx:0.60 fy:0.13 size:46 alpha:0.6];
-    [self addKey:@"L3"   fx:0.28 fy:0.88 size:44 alpha:0.5];
-    [self addKey:@"R3"   fx:0.78 fy:0.88 size:44 alpha:0.5];
 }
 
 - (void)loadLayout {
@@ -537,36 +443,31 @@ static NSString *PadLabel(NSString *k) {
 static void SetupVC(void) {
     if (gVC || !NSClassFromString(@"GCVirtualController")) return;
     if (@available(iOS 15.0, *)) {
-        NSSet *safe = [NSSet setWithObjects:GCInputLeftThumbstick, GCInputRightThumbstick,
-                       GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
-                       GCInputLeftShoulder, GCInputRightShoulder,
-                       GCInputLeftTrigger, GCInputRightTrigger, nil];
-        NSMutableArray<NSSet *> *variants = [NSMutableArray new];
-#if TRY_EXTENDED_ELEMENTS
-        NSMutableSet *ext = [safe mutableCopy];
-        [ext addObjectsFromArray:@[GCInputButtonMenu, GCInputButtonOptions,
-                                   GCInputLeftThumbstickButton, GCInputRightThumbstickButton]];
-        [variants addObject:ext];
-#endif
-        [variants addObject:safe];
+        GCVirtualControllerConfiguration *cfg = [GCVirtualControllerConfiguration new];
+        cfg.elements = [NSSet setWithObjects:
+                        GCInputLeftThumbstick, GCInputRightThumbstick,
+                        GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
+                        GCInputLeftShoulder, GCInputRightShoulder,
+                        GCInputLeftTrigger, GCInputRightTrigger, nil];
 
-        GCVirtualController *vc = nil;
-        for (NSSet *els in variants) {
-            @try {
-                GCVirtualControllerConfiguration *cfg = [GCVirtualControllerConfiguration new];
-                cfg.elements = els;
-                vc = [[GCVirtualController alloc] initWithConfiguration:cfg];
-            } @catch (NSException *e) {
-                NSLog(@"[Pad] GCVirtualController rejected config: %@", e.reason);
-                vc = nil;
-            }
-            if (vc) break;
+        // Документированный режим: системный интерфейс скрыт,
+        // ввод передаётся через setValue:forButtonElement: и setPosition:forDirectionPadElement:.
+        cfg.hidden = YES;
+
+        @try {
+            gVC = [[GCVirtualController alloc] initWithConfiguration:cfg];
+        } @catch (NSException *e) {
+            NSLog(@"[Pad] GCVirtualController init failed: %@", e.reason);
+            gVC = nil;
+            return;
         }
-        if (!vc) return;
-        gVC = vc;
-        [gVC connectWithReplyHandler:^(NSError *err) {
-            if (err) NSLog(@"[Pad] connect error: %@", err);
-        }];
+
+        if (gVC) {
+            [gVC connectWithReplyHandler:^(NSError *err) {
+                if (err) NSLog(@"[Pad] connect error: %@", err);
+                else NSLog(@"[Pad] connected with hidden system UI");
+            }];
+        }
     }
 }
 
@@ -597,18 +498,6 @@ static UIWindow *FindKeyWindow(void) {
     return UIApplication.sharedApplication.keyWindow;
 }
 
-static void HideSystemWindows(void) {
-    UIWindowScene *sc = ActiveScene();
-    for (UIWindow *w in sc.windows) {
-        if (w.isKeyWindow) continue;
-        if (w == gRoot.window) continue;
-        if (IsKeyboardWindow(w)) continue;
-        w.hidden = YES;
-        w.alpha = 0.0f;
-        w.userInteractionEnabled = NO;
-    }
-}
-
 static void AttachOverlay(void) {
     UIWindow *kw = FindKeyWindow();
     if (!kw) return;
@@ -624,18 +513,13 @@ static void AttachOverlay(void) {
 
 static void Tick(void) {
     SetupVC();
-    TryRegister();
     AttachOverlay();
-    HideSystemWindows();
 }
 
 __attribute__((constructor))
 static void PadInit(void) {
-    gLock = [NSObject new];
-    gState = [NSMutableDictionary new];
-    gElems = [NSMutableDictionary new];
-    gElemKeys = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory)
-                                      valueOptions:NSPointerFunctionsStrongMemory];
+    gButtonOwners = [NSMutableDictionary new];
+    gStickOwners = [NSMutableDictionary new];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
