@@ -23,7 +23,8 @@ static UIView *gPanel;
 static BOOL gEdit;
 static PadItem *gSel;
 
-static GCVirtualController *gVC;
+static GCVirtualController *gVC;       // основной контроллер: стики и кнопки
+static GCVirtualController *gDpadVC;   // отдельный контроллер: только D-pad
 static NSMutableDictionary<NSString *, NSHashTable<PadItem *> *> *gButtonOwners;
 static NSMutableDictionary<NSString *, PadItem *> *gStickOwners;
 
@@ -43,9 +44,38 @@ static NSString *ButtonElementForKey(NSString *key) {
     return map[key];
 }
 
+static BOOL PadIsDpadKey(NSString *key) {
+    return [@[@"UP", @"DOWN", @"LEFT", @"RIGHT"] containsObject:key];
+}
+
+static void PadUpdateDpad(void) {
+    if (!gDpadVC) return;
+    float x = 0.0f, y = 0.0f;
+    if ([gButtonOwners[@"LEFT"] allObjects].count)  x -= 1.0f;
+    if ([gButtonOwners[@"RIGHT"] allObjects].count) x += 1.0f;
+    if ([gButtonOwners[@"UP"] allObjects].count)    y += 1.0f;
+    if ([gButtonOwners[@"DOWN"] allObjects].count)  y -= 1.0f;
+    if (x != 0.0f && y != 0.0f) { const float inv = 0.70710678f; x *= inv; y *= inv; }
+    [gDpadVC setPosition:CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f)
+                    forDirectionPadElement:GCInputDirectionPad];
+}
+
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
+    if (!owner) return;
+    if (PadIsDpadKey(key)) {
+        NSHashTable<PadItem *> *dpadOwners = gButtonOwners[key];
+        if (!dpadOwners) {
+            dpadOwners = [NSHashTable hashTableWithOptions:
+                          (NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory)];
+            gButtonOwners[key] = dpadOwners;
+        }
+        if (down) [dpadOwners addObject:owner]; else [dpadOwners removeObject:owner];
+        PadUpdateDpad();
+        return;
+    }
+
     NSString *element = ButtonElementForKey(key);
-    if (!element || !gVC || !owner) return;
+    if (!element || !gVC) return;
 
     NSHashTable<PadItem *> *owners = gButtonOwners[key];
     if (!owners) {
@@ -81,13 +111,14 @@ static void PadReleaseStickForOwner(PadItem *owner, BOOL left) {
 #pragma mark - Данные раскладки
 
 static NSArray<NSString *> *AllKeys(void) {
-    return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"LS", @"RS"];
+    return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2",
+             @"UP", @"DOWN", @"LEFT", @"RIGHT", @"LS", @"RS"];
 }
 static NSString *PadLabel(NSString *k) {
     static NSDictionary *m;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        m = @{};
+        m = @{@"UP": @"▲", @"DOWN": @"▼", @"LEFT": @"◀", @"RIGHT": @"▶"};
     });
     return m[k] ?: k;
 }
@@ -169,6 +200,12 @@ static NSString *PadLabel(NSString *k) {
     if (![self isStick]) self.backgroundColor = [UIColor colorWithWhite:1 alpha:p ? 0.5 : 0.15];
 }
 
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    // Если UIKit удалил контрол из окна, сбрасываем зажатую ось/кнопку.
+    if (!self.window) [self releaseInput];
+}
+
 - (void)releaseInput {
     BOOL wasActive = _inputActive;
     _inputActive = NO;
@@ -238,7 +275,8 @@ static NSString *PadLabel(NSString *k) {
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (![self myTouch:touches]) return;
+    UITouch *ended = [self myTouch:touches];
+    if (!ended) return;
     if (gEdit) { _activeTouch = nil; return; }
     [self releaseInput];
 }
@@ -422,6 +460,12 @@ static NSString *PadLabel(NSString *k) {
     [self addKey:@"L1"   fx:0.06 fy:0.25 size:54 alpha:0.6];
     [self addKey:@"R2"   fx:0.94 fy:0.10 size:54 alpha:0.6];
     [self addKey:@"R1"   fx:0.94 fy:0.25 size:54 alpha:0.6];
+
+    // D-pad — отдельный крест для выбора оружия/предметов.
+    [self addKey:@"UP"    fx:0.31 fy:0.61 size:48 alpha:0.62];
+    [self addKey:@"LEFT"  fx:0.245 fy:0.75 size:48 alpha:0.62];
+    [self addKey:@"RIGHT" fx:0.375 fy:0.75 size:48 alpha:0.62];
+    [self addKey:@"DOWN"  fx:0.31 fy:0.89 size:48 alpha:0.62];
 }
 
 - (void)loadLayout {
@@ -433,41 +477,58 @@ static NSString *PadLabel(NSString *k) {
         [self addKey:k fx:[d[@"x"] doubleValue] fy:[d[@"y"] doubleValue]
                 size:[d[@"s"] doubleValue] alpha:[d[@"a"] doubleValue]];
     }
-    if (!_items.count) [self buildDefault];
+    if (!_items.count) {
+        [self buildDefault];
+    } else {
+        // Сохраняем старую раскладку, но добавляем D-pad, если в ней его ещё нет.
+        NSArray *dpad = @[@"UP", @"DOWN", @"LEFT", @"RIGHT"];
+        BOOL hasDpad = NO;
+        for (PadItem *it in _items) if ([dpad containsObject:it.key]) { hasDpad = YES; break; }
+        if (!hasDpad) {
+            [self addKey:@"UP"    fx:0.31 fy:0.61 size:48 alpha:0.62];
+            [self addKey:@"LEFT"  fx:0.245 fy:0.75 size:48 alpha:0.62];
+            [self addKey:@"RIGHT" fx:0.375 fy:0.75 size:48 alpha:0.62];
+            [self addKey:@"DOWN"  fx:0.31 fy:0.89 size:48 alpha:0.62];
+        }
+    }
 }
 
 @end
 
 #pragma mark - Системный GCVirtualController
 
-static void SetupVC(void) {
-    if (gVC || !NSClassFromString(@"GCVirtualController")) return;
+static GCVirtualController *CreateVirtualController(NSSet<NSString *> *elements, NSString *tag) {
+    if (!NSClassFromString(@"GCVirtualController")) return nil;
     if (@available(iOS 15.0, *)) {
         GCVirtualControllerConfiguration *cfg = [GCVirtualControllerConfiguration new];
-        cfg.elements = [NSSet setWithObjects:
-                        GCInputLeftThumbstick, GCInputRightThumbstick,
-                        GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
-                        GCInputLeftShoulder, GCInputRightShoulder,
-                        GCInputLeftTrigger, GCInputRightTrigger, nil];
-
-        // Документированный режим: системный интерфейс скрыт,
-        // ввод передаётся через setValue:forButtonElement: и setPosition:forDirectionPadElement:.
+        cfg.elements = elements;
         cfg.hidden = YES;
-
-        @try {
-            gVC = [[GCVirtualController alloc] initWithConfiguration:cfg];
-        } @catch (NSException *e) {
-            NSLog(@"[Pad] GCVirtualController init failed: %@", e.reason);
-            gVC = nil;
-            return;
-        }
-
-        if (gVC) {
-            [gVC connectWithReplyHandler:^(NSError *err) {
-                if (err) NSLog(@"[Pad] connect error: %@", err);
-                else NSLog(@"[Pad] connected with hidden system UI");
+        GCVirtualController *vc = nil;
+        @try { vc = [[GCVirtualController alloc] initWithConfiguration:cfg]; }
+        @catch (NSException *e) { NSLog(@"[Pad] %@ init failed: %@", tag, e.reason); return nil; }
+        if (vc) {
+            [vc connectWithReplyHandler:^(NSError *err) {
+                if (err) NSLog(@"[Pad] %@ connect error: %@", tag, err);
+                else NSLog(@"[Pad] %@ connected", tag);
             }];
         }
+        return vc;
+    }
+    return nil;
+}
+
+static void SetupVC(void) {
+    if (!gVC) {
+        gVC = CreateVirtualController(
+            [NSSet setWithObjects:GCInputLeftThumbstick, GCInputRightThumbstick,
+             GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
+             GCInputLeftShoulder, GCInputRightShoulder,
+             GCInputLeftTrigger, GCInputRightTrigger, nil], @"Main controller");
+    }
+    // Apple не допускает D-pad и Left Thumbstick в одной конфигурации:
+    // при их совместном добавлении D-pad не создаётся. Поэтому D-pad — второй контроллер.
+    if (!gDpadVC) {
+        gDpadVC = CreateVirtualController([NSSet setWithObject:GCInputDirectionPad], @"D-pad controller");
     }
 }
 
@@ -540,6 +601,8 @@ static void PadInit(void) {
         [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil
                          queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             for (PadItem *it in gRoot.items) [it releaseInput];   // отпустить всё при сворачивании
+            for (NSString *key in @[@"UP", @"DOWN", @"LEFT", @"RIGHT"]) [gButtonOwners[key] removeAllObjects];
+            PadUpdateDpad();
         }];
     });
 }
