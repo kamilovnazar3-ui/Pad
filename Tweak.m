@@ -1,499 +1,607 @@
-// Tweak.m
-// Сенсорное управление GTA 4: кастомные кнопки/стики поверх игры + подмена GCVirtualController.
-// Сборка: arm64, -fobjc-arc, -miphoneos-version-min=15.0, -weak_framework GameController
+// Tweak.m — кастомный сенсорный оверлей для GTA 4 (iOS, arm64, ARC, iOS 15+)
+// Сборка: -fobjc-arc -miphoneos-version-min=15.0 -weak_framework GameController
 
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
-#import <math.h>
 
-static NSString *const kLayoutKey = @"GTA4PadLayoutV2";
-static const float kPressTh = 0.25f;
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-typedef NS_ENUM(NSInteger, PadKind) {
-    PadKindButton = 0,
-    PadKindStick  = 1,
-    PadKindDpad   = 2
-};
+// Apple-контроллер падает на Menu/Options/L3/R3 в cfg.elements.
+// 0 = безопасный набор (по умолчанию). 1 = пробуем расширенный, при исключении откат на безопасный.
+#define TRY_EXTENDED_ELEMENTS 0
 
-@class PadItem, PadPassView, PadCtl;
+static NSString *const kLayoutKey = @"PadLayoutV2";
 
-static GCVirtualController *gVC;
+@class PadItem, PadPassView;
 static PadPassView *gRoot;
 static UIView *gPanel;
-static UIButton *gGear;
-static PadCtl *gCtl;
-static PadItem *gSelected;
-static BOOL gEditMode;
-static NSMutableDictionary<NSString *, NSNumber *> *gState;
-static NSMutableDictionary<NSString *, NSNumber *> *gLastPressed;
+static BOOL gEdit;
+static PadItem *gSel;
 
-static void SelectItem(PadItem *it);
+static GCVirtualController *gVC;
+static GCExtendedGamepad *gPad;
+static BOOL gRegistered;
 
-#pragma mark - Состояние виртуального геймпада
+static NSObject *gLock;
+static NSMutableDictionary<NSString *, NSNumber *> *gState;  // значения-подмены по ключам
+static NSMutableDictionary<NSString *, id> *gElems;          // ключ -> элемент GC
+static NSMapTable *gElemKeys;                                // элемент -> ключ (по указателю)
 
-// Ключи состояния:
-//  кнопки: A B X Y L1 R1 L2 R2 L3 R3 Menu Opt
-//  оси:    LX LY (левый стик), RX RY (правый стик), DX DY (D-Pad)
-// Производные (считаются из осей): LU LD LL LR, RU RD RL RR, DU DD DL DR
+#pragma mark - Подмена value / isPressed
 
-static float StateGet(NSString *k) {
-    if (!k) return 0;
-    @synchronized (gState) {
-        return gState[k].floatValue;
+static float (*o_btnValue)(id, SEL);
+static BOOL (*o_btnPressed)(id, SEL);
+static float (*o_axisValue)(id, SEL);
+
+static NSNumber *Override(id el) {
+    @synchronized (gLock) {
+        NSString *k = [gElemKeys objectForKey:el];
+        return k ? gState[k] : nil;
+    }
+}
+static float h_btnValue(id self, SEL _cmd) {
+    NSNumber *n = Override(self);
+    return n ? n.floatValue : o_btnValue(self, _cmd);
+}
+static BOOL h_btnPressed(id self, SEL _cmd) {
+    NSNumber *n = Override(self);
+    return n ? (n.floatValue >= 0.5f) : o_btnPressed(self, _cmd);
+}
+static float h_axisValue(id self, SEL _cmd) {
+    NSNumber *n = Override(self);
+    return n ? n.floatValue : o_axisValue(self, _cmd);
+}
+
+static void HookMethod(Class c, SEL s, IMP newImp, IMP *orig) {
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) return;
+    IMP cur = method_getImplementation(m);
+    if (cur == newImp) return;
+    if (*orig && *orig != cur) {
+        NSLog(@"[Pad] skip hook %@ on %@ (other original IMP)", NSStringFromSelector(s), NSStringFromClass(c));
+        return;
+    }
+    *orig = cur;
+    method_setImplementation(m, newImp);
+}
+
+static void Reg(NSString *key, id el) {
+    if (!el) { NSLog(@"[Pad] element %@ is nil on this controller", key); return; }
+    @synchronized (gLock) {
+        gElems[key] = el;
+        [gElemKeys setObject:key forKey:el];
+    }
+    Class c = [el class];
+    if ([el isKindOfClass:[GCControllerButtonInput class]]) {
+        HookMethod(c, @selector(value), (IMP)h_btnValue, (IMP *)&o_btnValue);
+        HookMethod(c, @selector(isPressed), (IMP)h_btnPressed, (IMP *)&o_btnPressed);
+    } else if ([el isKindOfClass:[GCControllerAxisInput class]]) {
+        HookMethod(c, @selector(value), (IMP)h_axisValue, (IMP *)&o_axisValue);
     }
 }
 
-static BOOL StateSet(NSString *k, float v) {
-    if (!k) return NO;
-    @synchronized (gState) {
-        float old = gState[k].floatValue;
+static void TryRegister(void) {
+    if (gRegistered || !gVC) return;
+    GCExtendedGamepad *p = gVC.controller.extendedGamepad;
+    if (!p) return;
+    gPad = p;
+    Reg(@"A", p.buttonA); Reg(@"B", p.buttonB); Reg(@"X", p.buttonX); Reg(@"Y", p.buttonY);
+    Reg(@"L1", p.leftShoulder); Reg(@"R1", p.rightShoulder);
+    Reg(@"L2", p.leftTrigger);  Reg(@"R2", p.rightTrigger);
+    Reg(@"L3", p.leftThumbstickButton); Reg(@"R3", p.rightThumbstickButton);
+    Reg(@"MENU", p.buttonMenu); Reg(@"OPT", p.buttonOptions);
+    Reg(@"DU", p.dpad.up); Reg(@"DD", p.dpad.down); Reg(@"DL", p.dpad.left); Reg(@"DR", p.dpad.right);
+    Reg(@"DPX", p.dpad.xAxis); Reg(@"DPY", p.dpad.yAxis);
+    Reg(@"LSX", p.leftThumbstick.xAxis);  Reg(@"LSY", p.leftThumbstick.yAxis);
+    Reg(@"RSX", p.rightThumbstick.xAxis); Reg(@"RSY", p.rightThumbstick.yAxis);
+    Reg(@"LU", p.leftThumbstick.up);  Reg(@"LD", p.leftThumbstick.down);
+    Reg(@"LL", p.leftThumbstick.left); Reg(@"LR", p.leftThumbstick.right);
+    Reg(@"RU", p.rightThumbstick.up);  Reg(@"RD", p.rightThumbstick.down);
+    Reg(@"RL", p.rightThumbstick.left); Reg(@"RR", p.rightThumbstick.right);
+    gRegistered = YES;
+    NSLog(@"[Pad] gamepad elements registered");
+}
+
+#pragma mark - Состояние и принудительный вызов коллбэков
+
+static id ElemFor(NSString *k) { @synchronized (gLock) { return gElems[k]; } }
+static float StateVal(NSString *k) { @synchronized (gLock) { return gState[k].floatValue; } }
+static float SetState(NSString *k, float v) {
+    @synchronized (gLock) {
+        NSNumber *o = gState[k];
         gState[k] = @(v);
-        return old != v;
+        return o ? o.floatValue : 0.0f;
     }
 }
 
-static float ElementValue(NSString *k) {
-    if (k.length == 2) {
-        unichar p = [k characterAtIndex:0];
-        unichar s = [k characterAtIndex:1];
-        if (p == 'L' || p == 'R' || p == 'D') {
-            NSString *pre = [k substringToIndex:1];
-            switch (s) {
-                case 'X': return StateGet([pre stringByAppendingString:@"X"]);
-                case 'Y': return StateGet([pre stringByAppendingString:@"Y"]);
-                case 'U': return MAX(0.0f, StateGet([pre stringByAppendingString:@"Y"]));
-                case 'D': return MAX(0.0f, -StateGet([pre stringByAppendingString:@"Y"]));
-                case 'L': return MAX(0.0f, -StateGet([pre stringByAppendingString:@"X"]));
-                case 'R': return MAX(0.0f, StateGet([pre stringByAppendingString:@"X"]));
-                default: break;
-            }
+static void FirePad(GCControllerElement *el) {
+    GCExtendedGamepad *p = gPad;
+    if (p && p.valueChangedHandler) p.valueChangedHandler(p, el);
+}
+
+static void FireKey(NSString *k, float old, float v) {
+    if (old == v) return;
+    id el = ElemFor(k);
+    if (!el) return;
+    if ([el isKindOfClass:[GCControllerButtonInput class]]) {
+        GCControllerButtonInput *b = el;
+        BOOL pr = v >= 0.5f, was = old >= 0.5f;
+        if (b.valueChangedHandler) b.valueChangedHandler(b, v, pr);
+        if (pr != was && b.pressedChangedHandler) b.pressedChangedHandler(b, v, pr);
+        FirePad(b);
+    } else if ([el isKindOfClass:[GCControllerAxisInput class]]) {
+        GCControllerAxisInput *a = el;
+        if (a.valueChangedHandler) a.valueChangedHandler(a, v);
+        FirePad(a);
+    }
+}
+
+static void PadSetStick(BOOL left, float x, float y) {
+    NSString *p = left ? @"L" : @"R";
+    NSArray<NSString *> *ks = @[[p stringByAppendingString:@"SX"], [p stringByAppendingString:@"SY"],
+                                [p stringByAppendingString:@"U"],  [p stringByAppendingString:@"D"],
+                                [p stringByAppendingString:@"L"],  [p stringByAppendingString:@"R"]];
+    float vs[6] = { x, y, fmaxf(0, y), fmaxf(0, -y), fmaxf(0, -x), fmaxf(0, x) };
+    float olds[6];
+    for (int i = 0; i < 6; i++) olds[i] = SetState(ks[i], vs[i]);
+    for (int i = 0; i < 6; i++) FireKey(ks[i], olds[i], vs[i]);
+    if (olds[0] != x || olds[1] != y) {
+        GCControllerDirectionPad *d = left ? gPad.leftThumbstick : gPad.rightThumbstick;
+        if (d && d.valueChangedHandler) d.valueChangedHandler(d, x, y);
+        if (d) FirePad(d);
+    }
+}
+
+static void PadSetButton(NSString *key, float v) {
+    float o = SetState(key, v);
+    FireKey(key, o, v);
+    if ([@[@"DU", @"DD", @"DL", @"DR"] containsObject:key]) {
+        float x = StateVal(@"DR") - StateVal(@"DL");
+        float y = StateVal(@"DU") - StateVal(@"DD");
+        float ox = SetState(@"DPX", x), oy = SetState(@"DPY", y);
+        FireKey(@"DPX", ox, x);
+        FireKey(@"DPY", oy, y);
+        if (ox != x || oy != y) {
+            GCControllerDirectionPad *d = gPad.dpad;
+            if (d && d.valueChangedHandler) d.valueChangedHandler(d, x, y);
+            if (d) FirePad(d);
         }
     }
-    return StateGet(k);
 }
 
-#pragma mark - Сопоставление элементов GCExtendedGamepad с ключами
+#pragma mark - Данные раскладки
 
-static NSString *PadKey(GCControllerDirectionPad *p, id el, NSString *pre) {
-    if (!p || !el) return nil;
-    if (el == p.xAxis) return [pre stringByAppendingString:@"X"];
-    if (el == p.yAxis) return [pre stringByAppendingString:@"Y"];
-    if (el == p.up)    return [pre stringByAppendingString:@"U"];
-    if (el == p.down)  return [pre stringByAppendingString:@"D"];
-    if (el == p.left)  return [pre stringByAppendingString:@"L"];
-    if (el == p.right) return [pre stringByAppendingString:@"R"];
-    return nil;
+static NSArray<NSString *> *AllKeys(void) {
+    return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"L3", @"R3",
+             @"MENU", @"OPT", @"DU", @"DD", @"DL", @"DR", @"LS", @"RS"];
 }
-
-static NSString *KeyForElement(id el) {
-    GCVirtualController *vc = gVC;
-    if (!vc || !el) return nil;
-    GCExtendedGamepad *g = vc.controller.extendedGamepad;
-    if (!g) return nil;
-    if (el == g.buttonA) return @"A";
-    if (el == g.buttonB) return @"B";
-    if (el == g.buttonX) return @"X";
-    if (el == g.buttonY) return @"Y";
-    if (el == g.leftShoulder) return @"L1";
-    if (el == g.rightShoulder) return @"R1";
-    if (el == g.leftTrigger) return @"L2";
-    if (el == g.rightTrigger) return @"R2";
-    if (el == g.buttonMenu) return @"Menu";
-    if (el == g.buttonOptions) return @"Opt";
-    if (el == g.leftThumbstickButton) return @"L3";
-    if (el == g.rightThumbstickButton) return @"R3";
-    NSString *r = PadKey(g.leftThumbstick, el, @"L");
-    if (r) return r;
-    r = PadKey(g.rightThumbstick, el, @"R");
-    if (r) return r;
-    return PadKey(g.dpad, el, @"D");
-}
-
-static GCControllerButtonInput *ButtonForKey(GCExtendedGamepad *g, NSString *k) {
-    if ([k isEqualToString:@"A"]) return g.buttonA;
-    if ([k isEqualToString:@"B"]) return g.buttonB;
-    if ([k isEqualToString:@"X"]) return g.buttonX;
-    if ([k isEqualToString:@"Y"]) return g.buttonY;
-    if ([k isEqualToString:@"L1"]) return g.leftShoulder;
-    if ([k isEqualToString:@"R1"]) return g.rightShoulder;
-    if ([k isEqualToString:@"L2"]) return g.leftTrigger;
-    if ([k isEqualToString:@"R2"]) return g.rightTrigger;
-    if ([k isEqualToString:@"Menu"]) return g.buttonMenu;
-    if ([k isEqualToString:@"Opt"]) return g.buttonOptions;
-    if ([k isEqualToString:@"L3"]) return g.leftThumbstickButton;
-    if ([k isEqualToString:@"R3"]) return g.rightThumbstickButton;
-    return nil;
-}
-
-#pragma mark - Перехват isPressed / value (method_setImplementation)
-
-static IMP oBtnValue, oBtnPressed, oAxisValue;
-
-static float hkBtnValue(id self, SEL _cmd) {
-    float orig = ((float (*)(id, SEL))oBtnValue)(self, _cmd);
-    NSString *k = KeyForElement(self);
-    if (!k) return orig;
-    float v = ElementValue(k);
-    return v > orig ? v : orig;
-}
-
-static BOOL hkBtnPressed(id self, SEL _cmd) {
-    BOOL orig = ((BOOL (*)(id, SEL))oBtnPressed)(self, _cmd);
-    if (orig) return YES;
-    NSString *k = KeyForElement(self);
-    if (!k) return NO;
-    return ElementValue(k) > kPressTh;
-}
-
-static float hkAxisValue(id self, SEL _cmd) {
-    float orig = ((float (*)(id, SEL))oAxisValue)(self, _cmd);
-    NSString *k = KeyForElement(self);
-    if (!k) return orig;
-    float v = ElementValue(k);
-    return fabsf(v) > fabsf(orig) ? v : orig;
-}
-
-static void InstallHooks(void) {
+static NSString *PadLabel(NSString *k) {
+    static NSDictionary *m;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        Method m = class_getInstanceMethod([GCControllerButtonInput class], @selector(value));
-        if (m) oBtnValue = method_setImplementation(m, (IMP)hkBtnValue);
-        m = class_getInstanceMethod([GCControllerButtonInput class], @selector(isPressed));
-        if (m) oBtnPressed = method_setImplementation(m, (IMP)hkBtnPressed);
-        m = class_getInstanceMethod([GCControllerAxisInput class], @selector(value));
-        if (m) oAxisValue = method_setImplementation(m, (IMP)hkAxisValue);
+        m = @{@"DU": @"▲", @"DD": @"▼", @"DL": @"◀", @"DR": @"▶", @"MENU": @"MENU", @"OPT": @"OPT"};
     });
-}
-
-#pragma mark - Принудительные коллбэки valueChangedHandler / pressedChangedHandler
-
-static void FireButtonElement(GCControllerButtonInput *b, NSString *k) {
-    if (!b || !k) return;
-    float v = ElementValue(k);
-    BOOL p = v > kPressTh;
-    BOOL last = [gLastPressed[k] boolValue];
-    gLastPressed[k] = @(p);
-    GCControllerButtonValueChangedHandler vh = b.valueChangedHandler;
-    if (vh) vh(b, v, p);
-    if (p != last) {
-        GCControllerButtonValueChangedHandler ph = b.pressedChangedHandler;
-        if (ph) ph(b, v, p);
-    }
-}
-
-static void FireButton(NSString *k) {
-    GCExtendedGamepad *g = gVC.controller.extendedGamepad;
-    if (!g || !k) return;
-    GCControllerButtonInput *b = ButtonForKey(g, k);
-    if (!b) return;
-    FireButtonElement(b, k);
-    GCExtendedGamepadValueChangedHandler gh = g.valueChangedHandler;
-    if (gh) gh(g, b);
-}
-
-// pre: @"L" (левый стик), @"R" (правый стик), @"D" (D-Pad)
-static void FirePad(NSString *pre) {
-    GCExtendedGamepad *g = gVC.controller.extendedGamepad;
-    if (!g || !pre) return;
-    GCControllerDirectionPad *pad = nil;
-    if ([pre isEqualToString:@"L"]) pad = g.leftThumbstick;
-    else if ([pre isEqualToString:@"R"]) pad = g.rightThumbstick;
-    else pad = g.dpad;
-    if (!pad) return;
-
-    float x = StateGet([pre stringByAppendingString:@"X"]);
-    float y = StateGet([pre stringByAppendingString:@"Y"]);
-
-    FireButtonElement(pad.up,    [pre stringByAppendingString:@"U"]);
-    FireButtonElement(pad.down,  [pre stringByAppendingString:@"D"]);
-    FireButtonElement(pad.left,  [pre stringByAppendingString:@"L"]);
-    FireButtonElement(pad.right, [pre stringByAppendingString:@"R"]);
-
-    GCControllerAxisValueChangedHandler xh = pad.xAxis.valueChangedHandler;
-    if (xh) xh(pad.xAxis, x);
-    GCControllerAxisValueChangedHandler yh = pad.yAxis.valueChangedHandler;
-    if (yh) yh(pad.yAxis, y);
-
-    GCControllerDirectionPadValueChangedHandler dh = pad.valueChangedHandler;
-    if (dh) dh(pad, x, y);
-
-    GCExtendedGamepadValueChangedHandler gh = g.valueChangedHandler;
-    if (gh) gh(g, pad);
-}
-
-#pragma mark - Интерфейсы
-
-@interface PadItem : UIView
-@property (nonatomic, copy) NSString *key;          // ключ кнопки или префикс стика: L / R / D
-@property (nonatomic, assign) PadKind kind;
-@property (nonatomic, assign) CGFloat nx;           // центр, нормализованный 0..1
-@property (nonatomic, assign) CGFloat ny;
-@property (nonatomic, assign) CGFloat size;         // диаметр, pt
-@property (nonatomic, assign) CGFloat itemAlpha;    // 0.1..1
-@property (nonatomic, strong) UITouch *activeTouch; // свой палец для каждого элемента (мультитач)
-@property (nonatomic, assign) BOOL editSelected;
-- (instancetype)initWithKind:(PadKind)kind key:(NSString *)key;
-- (void)refreshStyle;
-- (void)releaseState;
-- (NSString *)displayName;
-@end
-
-@interface PadPassView : UIView
-- (PadItem *)addKind:(NSInteger)kind key:(NSString *)key x:(CGFloat)x y:(CGFloat)y size:(CGFloat)size alpha:(CGFloat)alpha;
-- (void)loadLayout;
-- (void)saveLayout;
-- (void)buildDefaults;
-- (void)removeAllItems;
-- (void)chromeToFront;
-@end
-
-@interface PadCtl : NSObject
-@property (nonatomic, strong) UISwitch *editSwitch;
-@property (nonatomic, strong) UISlider *sizeSlider;
-@property (nonatomic, strong) UISlider *alphaSlider;
-@property (nonatomic, strong) UILabel *selLabel;
-- (void)buildChrome;
-- (void)syncSliders;
-- (void)setEdit:(BOOL)on;
-@end
-
-static void ReleaseAllItems(void) {
-    for (UIView *v in [gRoot.subviews copy]) {
-        if ([v isKindOfClass:[PadItem class]]) [(PadItem *)v releaseState];
-    }
-}
-
-static NSArray *AddSpecs(void) {
-    static NSArray *a;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        a = @[ @[@"A", @0, @"A"],  @[@"B", @0, @"B"],  @[@"X", @0, @"X"],  @[@"Y", @0, @"Y"],
-               @[@"L1", @0, @"L1"], @[@"R1", @0, @"R1"], @[@"L2", @0, @"L2"], @[@"R2", @0, @"R2"],
-               @[@"L3", @0, @"L3"], @[@"R3", @0, @"R3"], @[@"Menu", @0, @"Menu"], @[@"Options", @0, @"Opt"],
-               @[@"Стик L", @1, @"L"], @[@"Стик R", @1, @"R"], @[@"D-Pad", @2, @"D"] ];
-    });
-    return a;
+    return m[k] ?: k;
 }
 
 #pragma mark - PadItem
 
-@implementation PadItem {
-    UILabel *_label;
-    UIView *_knob;
-    CGPoint _stickVal;
-}
+@interface PadItem : UIView
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic) CGFloat fx, fy, diameter, opac;
+@property (nonatomic, strong) UITouch *activeTouch;
+@property (nonatomic, strong) UIView *knob;
+@property (nonatomic, strong) UILabel *label;
+@property (nonatomic) CGPoint grab;
+- (instancetype)initWithKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a;
+- (BOOL)isStick;
+- (void)applyStyle;
+- (void)releaseInput;
+- (void)setSel:(BOOL)s;
+@end
 
-- (instancetype)initWithKind:(PadKind)kind key:(NSString *)key {
-    self = [super initWithFrame:CGRectMake(0, 0, 64, 64)];
-    if (self) {
-        _kind = kind;
-        _key = [key copy];
-        _size = 64;
-        _itemAlpha = 0.6;
-        _nx = 0.5;
-        _ny = 0.5;
-        self.multipleTouchEnabled = YES;
-        self.userInteractionEnabled = YES;
-        self.clipsToBounds = NO;
+@implementation PadItem
 
-        _label = [[UILabel alloc] initWithFrame:CGRectZero];
+- (instancetype)initWithKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a {
+    self = [super initWithFrame:CGRectMake(0, 0, s, s)];
+    if (!self) return nil;
+    _key = [k copy]; _fx = fx; _fy = fy; _diameter = s; _opac = a;
+    self.multipleTouchEnabled = YES;
+    self.exclusiveTouch = NO;
+    self.layer.borderWidth = 2;
+    self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
+    self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
+    if ([self isStick]) {
+        _knob = [UIView new];
+        _knob.userInteractionEnabled = NO;
+        _knob.backgroundColor = [UIColor colorWithWhite:1 alpha:0.5];
+        [self addSubview:_knob];
+    } else {
+        _label = [UILabel new];
+        _label.userInteractionEnabled = NO;
         _label.textAlignment = NSTextAlignmentCenter;
         _label.textColor = [UIColor whiteColor];
-        _label.userInteractionEnabled = NO;
+        _label.text = PadLabel(k);
         _label.adjustsFontSizeToFitWidth = YES;
         _label.minimumScaleFactor = 0.5;
         [self addSubview:_label];
-
-        if (kind != PadKindButton) {
-            _knob = [[UIView alloc] initWithFrame:CGRectZero];
-            _knob.userInteractionEnabled = NO;
-            _knob.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-            [self addSubview:_knob];
-        }
-        [self refreshStyle];
     }
+    [self applyStyle];
     return self;
 }
 
-- (NSString *)displayName {
-    if (self.kind == PadKindButton) return self.key;
-    if (self.kind == PadKindDpad) return @"D-Pad";
-    return [self.key isEqualToString:@"L"] ? @"Стик L" : @"Стик R";
-}
+- (BOOL)isStick { return [_key isEqualToString:@"LS"] || [_key isEqualToString:@"RS"]; }
 
-- (NSString *)titleText {
-    if (self.kind == PadKindButton) return self.key;
-    if (self.kind == PadKindDpad) return @"✛";
-    if (gEditMode) return [self.key isEqualToString:@"L"] ? @"LS" : @"RS";
-    return @"";
-}
-
-- (void)updateKnob {
-    if (!_knob) return;
-    CGFloat s = self.size;
-    CGFloat ks = s * 0.42;
-    CGFloat maxOff = s / 2.0 - ks / 2.0;
-    _knob.bounds = CGRectMake(0, 0, ks, ks);
-    _knob.layer.cornerRadius = ks / 2.0;
-    _knob.center = CGPointMake(s / 2.0 + _stickVal.x * maxOff, s / 2.0 - _stickVal.y * maxOff);
-}
-
-- (void)refreshStyle {
-    CGFloat s = MAX(30.0, self.size);
-    self.bounds = CGRectMake(0, 0, s, s);
-    self.layer.cornerRadius = s / 2.0;
-    self.alpha = MAX(0.1, MIN(1.0, self.itemAlpha));
-    BOOL pressed = (self.activeTouch != nil) && !gEditMode;
-    self.backgroundColor = [UIColor colorWithWhite:(pressed ? 1.0 : 0.1) alpha:(pressed ? 0.45 : 0.35)];
-    self.layer.borderWidth = gEditMode ? 2.0 : 1.5;
-    UIColor *bc;
-    if (gEditMode) bc = self.editSelected ? [UIColor yellowColor] : [UIColor cyanColor];
-    else bc = [UIColor colorWithWhite:1.0 alpha:0.7];
-    self.layer.borderColor = bc.CGColor;
-    _label.frame = self.bounds;
-    _label.font = [UIFont boldSystemFontOfSize:MAX(10.0, s * (self.kind == PadKindButton ? 0.32 : 0.16))];
-    _label.text = [self titleText];
-    [self updateKnob];
-}
-
-- (void)updateStickFromTouch:(UITouch *)t {
-    CGPoint p = [t locationInView:self];
-    CGFloat r = self.size / 2.0;
-    if (r < 1) return;
-    CGFloat dx = p.x - r, dy = p.y - r;
-    CGFloat nx = dx / r, ny = -dy / r;
-    CGFloat mag = sqrt(nx * nx + ny * ny);
-    if (mag > 1.0) { nx /= mag; ny /= mag; mag = 1.0; }
-    if (mag < 0.12) { nx = 0; ny = 0; }
-
-    float ox = (float)nx, oy = (float)ny;
-    if (self.kind == PadKindDpad) {
-        ox = nx > 0.4 ? 1.0f : (nx < -0.4 ? -1.0f : 0.0f);
-        oy = ny > 0.4 ? 1.0f : (ny < -0.4 ? -1.0f : 0.0f);
+- (void)applyStyle {
+    CGFloat d = _diameter;
+    self.bounds = CGRectMake(0, 0, d, d);
+    self.layer.cornerRadius = d / 2;
+    self.alpha = MAX(0.1, MIN(1.0, _opac));
+    if (_knob) {
+        CGFloat kd = d * 0.42;
+        _knob.bounds = CGRectMake(0, 0, kd, kd);
+        _knob.layer.cornerRadius = kd / 2;
+        _knob.center = CGPointMake(d / 2, d / 2);
+    } else {
+        _label.frame = CGRectInset(self.bounds, 4, 4);
+        _label.font = [UIFont boldSystemFontOfSize:MAX(10, d * 0.3)];
     }
-    _stickVal = CGPointMake(ox, oy);
-    BOOL cx = StateSet([self.key stringByAppendingString:@"X"], ox);
-    BOOL cy = StateSet([self.key stringByAppendingString:@"Y"], oy);
-    [self updateKnob];
-    if (cx || cy) FirePad(self.key);
+}
+
+- (void)setSel:(BOOL)s {
+    self.layer.borderWidth = s ? 3 : 2;
+    self.layer.borderColor = (s ? [UIColor yellowColor] : [UIColor colorWithWhite:1 alpha:0.7]).CGColor;
+}
+
+- (void)setPressedUI:(BOOL)p {
+    if (![self isStick]) self.backgroundColor = [UIColor colorWithWhite:1 alpha:p ? 0.5 : 0.15];
+}
+
+- (void)releaseInput {
+    if (!_activeTouch && !gRegistered) return;
+    _activeTouch = nil;
+    if ([self isStick]) {
+        _knob.center = CGPointMake(_diameter / 2, _diameter / 2);
+        PadSetStick([_key isEqualToString:@"LS"], 0, 0);
+    } else {
+        [self setPressedUI:NO];
+        PadSetButton(_key, 0);
+    }
+}
+
+- (void)updateStick:(UITouch *)t {
+    CGPoint p = [t locationInView:self];
+    CGFloat r = self.bounds.size.width / 2;
+    CGFloat dx = p.x - r, dy = p.y - r;
+    CGFloat len = hypot(dx, dy);
+    if (len > r) { dx *= r / len; dy *= r / len; }
+    _knob.center = CGPointMake(r + dx, r + dy);
+    float x = dx / r, y = -dy / r;
+    if (hypotf(x, y) < 0.06f) { x = 0; y = 0; }
+    PadSetStick([_key isEqualToString:@"LS"], x, y);
+}
+
+- (UITouch *)myTouch:(NSSet<UITouch *> *)touches {
+    return (_activeTouch && [touches containsObject:_activeTouch]) ? _activeTouch : nil;
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (self.activeTouch) return;           // этот элемент уже занят своим пальцем
-    UITouch *t = touches.anyObject;
+    if (_activeTouch) return;
+    UITouch *t = nil;
+    for (UITouch *x in touches) { if (x.view == self) { t = x; break; } }
     if (!t) return;
-    self.activeTouch = t;
-    if (gEditMode) {
-        SelectItem(self);
-        return;
-    }
-    if (self.kind == PadKindButton) {
-        if (StateSet(self.key, 1.0f)) FireButton(self.key);
+    _activeTouch = t;
+    if (gEdit) {
+        gSel = self;
+        CGPoint p = [t locationInView:self.superview];
+        _grab = CGPointMake(p.x - self.center.x, p.y - self.center.y);
+        [gRoot refreshSelection];
+    } else if ([self isStick]) {
+        [self updateStick:t];
     } else {
-        [self updateStickFromTouch:t];
+        [self setPressedUI:YES];
+        PadSetButton(_key, 1.0f);
     }
-    [self refreshStyle];
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *t = self.activeTouch;
-    if (!t || ![touches containsObject:t]) return;
-    if (gEditMode) {
+    UITouch *t = [self myTouch:touches];
+    if (!t) return;
+    if (gEdit) {
         UIView *sv = self.superview;
-        if (!sv) return;
-        CGSize W = sv.bounds.size;
-        if (W.width < 1 || W.height < 1) return;
-        CGPoint a = [t locationInView:sv];
-        CGPoint b = [t previousLocationInView:sv];
-        self.nx = MIN(1.0, MAX(0.0, self.nx + (a.x - b.x) / W.width));
-        self.ny = MIN(1.0, MAX(0.0, self.ny + (a.y - b.y) / W.height));
-        [sv setNeedsLayout];
-        return;
+        CGPoint p = [t locationInView:sv];
+        CGFloat cx = MAX(0, MIN(sv.bounds.size.width, p.x - _grab.x));
+        CGFloat cy = MAX(0, MIN(sv.bounds.size.height, p.y - _grab.y));
+        self.center = CGPointMake(cx, cy);
+        _fx = cx / sv.bounds.size.width;
+        _fy = cy / sv.bounds.size.height;
+    } else if ([self isStick]) {
+        [self updateStick:t];
     }
-    if (self.kind != PadKindButton) [self updateStickFromTouch:t];
-}
-
-- (void)finishTouches:(NSSet<UITouch *> *)touches {
-    UITouch *t = self.activeTouch;
-    if (!t || ![touches containsObject:t]) return;
-    if (gEditMode) {
-        self.activeTouch = nil;
-        [gRoot saveLayout];
-        [self refreshStyle];
-        return;
-    }
-    [self releaseState];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self finishTouches:touches];
+    if (![self myTouch:touches]) return;
+    if (gEdit) { _activeTouch = nil; return; }
+    [self releaseInput];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self finishTouches:touches];
-}
-
-- (void)releaseState {
-    self.activeTouch = nil;
-    if (self.kind == PadKindButton) {
-        if (StateSet(self.key, 0.0f)) FireButton(self.key);
-    } else {
-        BOOL a = StateSet([self.key stringByAppendingString:@"X"], 0.0f);
-        BOOL b = StateSet([self.key stringByAppendingString:@"Y"], 0.0f);
-        _stickVal = CGPointZero;
-        if (a || b) FirePad(self.key);
-    }
-    [self refreshStyle];
+    [self touchesEnded:touches withEvent:event];
 }
 
 @end
 
-#pragma mark - Окна: поиск активной сцены / key-окна / скрытие системного оверлея
+#pragma mark - PadPassView (корневой контейнер + панель настроек gPanel)
 
-static BOOL IsKeyboardWindow(UIWindow *w) {
-    NSString *cn = NSStringFromClass([w class]);
-    return [cn containsString:@"Keyboard"] || [cn containsString:@"TextEffects"];
+@interface PadPassView : UIView
+@property (nonatomic, strong) NSMutableArray<PadItem *> *items;
+@property (nonatomic, strong) UIButton *gear;
+@property (nonatomic, strong) UISwitch *editSw;
+@property (nonatomic, strong) UISlider *sizeSl, *alphaSl;
+@property (nonatomic, strong) UIButton *typeBtn;
+@property (nonatomic) NSInteger typeIdx;
+- (void)refreshSelection;
+@end
+
+@implementation PadPassView
+
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.multipleTouchEnabled = YES;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _items = [NSMutableArray new];
+    [self buildGearAndPanel];
+    [self loadLayout];
+    return self;
 }
+
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+    UIView *v = [super hitTest:p withEvent:e];
+    return (v == self) ? nil : v;   // всё мимо кнопок уходит игре
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    for (PadItem *it in _items) it.center = CGPointMake(it.fx * w, it.fy * h);
+    _gear.center = CGPointMake(w / 2, self.safeAreaInsets.top + 24);
+    gPanel.center = CGPointMake(w / 2, h / 2);
+    [self bringSubviewToFront:_gear];
+    [self bringSubviewToFront:gPanel];
+}
+
+#pragma mark panel
+
+- (UILabel *)labelAt:(CGRect)r text:(NSString *)t {
+    UILabel *l = [[UILabel alloc] initWithFrame:r];
+    l.text = t; l.textColor = [UIColor whiteColor]; l.font = [UIFont systemFontOfSize:14];
+    [gPanel addSubview:l];
+    return l;
+}
+
+- (UIButton *)btnAt:(CGRect)r title:(NSString *)t action:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = r;
+    [b setTitle:t forState:UIControlStateNormal];
+    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
+    b.layer.cornerRadius = 8;
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
+    [gPanel addSubview:b];
+    return b;
+}
+
+- (void)buildGearAndPanel {
+    _gear = [UIButton buttonWithType:UIButtonTypeSystem];
+    _gear.frame = CGRectMake(0, 0, 44, 44);
+    [_gear setTitle:@"⚙︎" forState:UIControlStateNormal];
+    _gear.titleLabel.font = [UIFont systemFontOfSize:22];
+    [_gear setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _gear.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    _gear.layer.cornerRadius = 22;
+    _gear.alpha = 0.6;
+    [_gear addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_gear];
+
+    gPanel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 290, 305)];
+    gPanel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
+    gPanel.layer.cornerRadius = 14;
+    gPanel.hidden = YES;
+    [self addSubview:gPanel];
+
+    [self labelAt:CGRectMake(14, 10, 200, 24) text:@"Раскладка"];
+    [self labelAt:CGRectMake(14, 44, 120, 28) text:@"Редактирование"];
+    _editSw = [[UISwitch alloc] initWithFrame:CGRectMake(220, 42, 51, 31)];
+    [_editSw addTarget:self action:@selector(editToggled:) forControlEvents:UIControlEventValueChanged];
+    [gPanel addSubview:_editSw];
+
+    [self labelAt:CGRectMake(14, 86, 50, 24) text:@"Размер"];
+    _sizeSl = [[UISlider alloc] initWithFrame:CGRectMake(70, 86, 205, 24)];
+    _sizeSl.minimumValue = 36; _sizeSl.maximumValue = 240; _sizeSl.value = 64;
+    [_sizeSl addTarget:self action:@selector(sizeChanged) forControlEvents:UIControlEventValueChanged];
+    [gPanel addSubview:_sizeSl];
+
+    [self labelAt:CGRectMake(14, 124, 50, 24) text:@"Прозр."];
+    _alphaSl = [[UISlider alloc] initWithFrame:CGRectMake(70, 124, 205, 24)];
+    _alphaSl.minimumValue = 0.1; _alphaSl.maximumValue = 1.0; _alphaSl.value = 0.6;
+    [_alphaSl addTarget:self action:@selector(alphaChanged) forControlEvents:UIControlEventValueChanged];
+    [gPanel addSubview:_alphaSl];
+
+    _typeBtn = [self btnAt:CGRectMake(14, 166, 125, 36) title:@"Тип: A" action:@selector(cycleType)];
+    [self btnAt:CGRectMake(151, 166, 125, 36) title:@"Добавить" action:@selector(addTapped)];
+    [self btnAt:CGRectMake(14, 212, 125, 36) title:@"Удалить" action:@selector(deleteTapped)];
+    [self btnAt:CGRectMake(151, 212, 125, 36) title:@"Сброс" action:@selector(resetTapped)];
+    [self btnAt:CGRectMake(14, 258, 125, 36) title:@"Сохранить" action:@selector(saveTapped)];
+    [self btnAt:CGRectMake(151, 258, 125, 36) title:@"Закрыть" action:@selector(togglePanel)];
+}
+
+- (void)togglePanel { gPanel.hidden = !gPanel.hidden; [self bringSubviewToFront:gPanel]; }
+
+- (void)editToggled:(UISwitch *)s {
+    gEdit = s.on;
+    for (PadItem *it in _items) [it releaseInput];
+    [self refreshSelection];
+}
+
+- (void)refreshSelection {
+    for (PadItem *it in _items) [it setSel:(gEdit && it == gSel)];
+    if (gSel) { _sizeSl.value = gSel.diameter; _alphaSl.value = gSel.opac; }
+}
+
+- (void)sizeChanged  { if (!gSel) return; gSel.diameter = _sizeSl.value; [gSel applyStyle]; }
+- (void)alphaChanged { if (!gSel) return; gSel.opac = _alphaSl.value;     [gSel applyStyle]; }
+
+- (void)cycleType {
+    _typeIdx = (_typeIdx + 1) % AllKeys().count;
+    [_typeBtn setTitle:[NSString stringWithFormat:@"Тип: %@", AllKeys()[_typeIdx]] forState:UIControlStateNormal];
+}
+
+- (PadItem *)addKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a {
+    PadItem *it = [[PadItem alloc] initWithKey:k fx:fx fy:fy size:s alpha:a];
+    [_items addObject:it];
+    [self insertSubview:it belowSubview:_gear];
+    [self setNeedsLayout];
+    return it;
+}
+
+- (void)addTapped {
+    NSString *k = AllKeys()[_typeIdx];
+    BOOL stick = [k isEqualToString:@"LS"] || [k isEqualToString:@"RS"];
+    gSel = [self addKey:k fx:0.5 fy:0.5 size:(stick ? 140 : 60) alpha:0.6];
+    _editSw.on = YES; gEdit = YES;
+    [self refreshSelection];
+}
+
+- (void)deleteTapped {
+    if (!gSel) return;
+    [gSel releaseInput];
+    [_items removeObject:gSel];
+    [gSel removeFromSuperview];
+    gSel = nil;
+    [self refreshSelection];
+}
+
+- (void)resetTapped {
+    for (PadItem *it in _items) { [it releaseInput]; [it removeFromSuperview]; }
+    [_items removeAllObjects];
+    gSel = nil;
+    [self buildDefault];
+    [self refreshSelection];
+}
+
+- (void)saveTapped {
+    NSMutableArray *arr = [NSMutableArray new];
+    for (PadItem *it in _items)
+        [arr addObject:@{@"k": it.key, @"x": @(it.fx), @"y": @(it.fy), @"s": @(it.diameter), @"a": @(it.opac)}];
+    [[NSUserDefaults standardUserDefaults] setObject:arr forKey:kLayoutKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+- (void)buildDefault {
+    [self addKey:@"LS"   fx:0.14 fy:0.70 size:150 alpha:0.5];
+    [self addKey:@"RS"   fx:0.64 fy:0.76 size:130 alpha:0.5];
+    [self addKey:@"A"    fx:0.88 fy:0.82 size:58 alpha:0.6];
+    [self addKey:@"B"    fx:0.95 fy:0.68 size:58 alpha:0.6];
+    [self addKey:@"X"    fx:0.81 fy:0.68 size:58 alpha:0.6];
+    [self addKey:@"Y"    fx:0.88 fy:0.54 size:58 alpha:0.6];
+    [self addKey:@"L2"   fx:0.06 fy:0.10 size:54 alpha:0.6];
+    [self addKey:@"L1"   fx:0.06 fy:0.25 size:54 alpha:0.6];
+    [self addKey:@"R2"   fx:0.94 fy:0.10 size:54 alpha:0.6];
+    [self addKey:@"R1"   fx:0.94 fy:0.25 size:54 alpha:0.6];
+    [self addKey:@"MENU" fx:0.40 fy:0.13 size:46 alpha:0.6];
+    [self addKey:@"OPT"  fx:0.60 fy:0.13 size:46 alpha:0.6];
+    [self addKey:@"L3"   fx:0.28 fy:0.88 size:44 alpha:0.5];
+    [self addKey:@"R3"   fx:0.78 fy:0.88 size:44 alpha:0.5];
+}
+
+- (void)loadLayout {
+    NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kLayoutKey];
+    if (!arr.count) { [self buildDefault]; return; }
+    for (NSDictionary *d in arr) {
+        NSString *k = d[@"k"];
+        if (![AllKeys() containsObject:k]) continue;
+        [self addKey:k fx:[d[@"x"] doubleValue] fy:[d[@"y"] doubleValue]
+                size:[d[@"s"] doubleValue] alpha:[d[@"a"] doubleValue]];
+    }
+    if (!_items.count) [self buildDefault];
+}
+
+@end
+
+#pragma mark - Системный GCVirtualController
+
+static void SetupVC(void) {
+    if (gVC || !NSClassFromString(@"GCVirtualController")) return;
+    if (@available(iOS 15.0, *)) {
+        NSSet *safe = [NSSet setWithObjects:GCInputLeftThumbstick, GCInputRightThumbstick,
+                       GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
+                       GCInputLeftShoulder, GCInputRightShoulder,
+                       GCInputLeftTrigger, GCInputRightTrigger, nil];
+        NSMutableArray<NSSet *> *variants = [NSMutableArray new];
+#if TRY_EXTENDED_ELEMENTS
+        NSMutableSet *ext = [safe mutableCopy];
+        [ext addObjectsFromArray:@[GCInputButtonMenu, GCInputButtonOptions,
+                                   GCInputLeftThumbstickButton, GCInputRightThumbstickButton]];
+        [variants addObject:ext];
+#endif
+        [variants addObject:safe];
+
+        GCVirtualController *vc = nil;
+        for (NSSet *els in variants) {
+            @try {
+                GCVirtualControllerConfiguration *cfg = [GCVirtualControllerConfiguration new];
+                cfg.elements = els;
+                vc = [[GCVirtualController alloc] initWithConfiguration:cfg];
+            } @catch (NSException *e) {
+                NSLog(@"[Pad] GCVirtualController rejected config: %@", e.reason);
+                vc = nil;
+            }
+            if (vc) break;
+        }
+        if (!vc) return;
+        gVC = vc;
+        [gVC connectWithReplyHandler:^(NSError *err) {
+            if (err) NSLog(@"[Pad] connect error: %@", err);
+        }];
+    }
+}
+
+#pragma mark - Окна, оверлей, таймер
 
 static UIWindowScene *ActiveScene(void) {
     UIWindowScene *fallback = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         if (s.activationState == UISceneActivationStateForegroundActive) return (UIWindowScene *)s;
-        if (!fallback && s.activationState == UISceneActivationStateForegroundInactive) fallback = (UIWindowScene *)s;
+        if (!fallback && s.activationState == UISceneActivationStateForegroundInactive)
+            fallback = (UIWindowScene *)s;
     }
     return fallback;
 }
 
-static UIWindow *FindKeyWindow(void) {
-    UIWindowScene *sc = ActiveScene();
-    for (UIWindow *w in sc.windows) {
-        if (w.isKeyWindow && !IsKeyboardWindow(w)) return w;
-    }
-    id<UIApplicationDelegate> d = UIApplication.sharedApplication.delegate;
-    if ([d respondsToSelector:@selector(window)]) {
-        UIWindow *w = [(id)d window];
-        if (w) return w;
-    }
-    for (UIWindow *w in sc.windows) {
-        if (!w.hidden && w.windowLevel == UIWindowLevelNormal && !IsKeyboardWindow(w)) return w;
-    }
-    return nil;
+static BOOL IsKeyboardWindow(UIWindow *w) {
+    NSString *cn = NSStringFromClass([w class]);
+    return [cn containsString:@"Keyboard"] || [cn containsString:@"TextEffects"];
 }
 
-// Прячем все неключевые окна активной сцены (системный оверлей GCVirtualController), кроме клавиатуры.
+static UIWindow *FindKeyWindow(void) {
+    UIWindowScene *sc = ActiveScene();
+    for (UIWindow *w in sc.windows)
+        if (w.isKeyWindow && !w.hidden && !IsKeyboardWindow(w)) return w;
+    for (UIWindow *w in sc.windows)
+        if (!w.hidden && w.alpha > 0.01 && !IsKeyboardWindow(w)) return w;
+    return UIApplication.sharedApplication.keyWindow;
+}
+
 static void HideSystemWindows(void) {
     UIWindowScene *sc = ActiveScene();
-    if (!sc) return;
-    UIWindow *keep = gRoot.window;
-    BOOL hasKey = NO;
     for (UIWindow *w in sc.windows) {
-        if (w.isKeyWindow) { hasKey = YES; break; }
-    }
-    if (!hasKey && !keep) return;   // не прячем всё подряд, если игровое окно не определено
-    for (UIWindow *w in sc.windows) {
-        if (w.isKeyWindow || w == keep) continue;
+        if (w.isKeyWindow) continue;
+        if (w == gRoot.window) continue;
         if (IsKeyboardWindow(w)) continue;
         w.hidden = YES;
         w.alpha = 0.0f;
@@ -501,408 +609,53 @@ static void HideSystemWindows(void) {
     }
 }
 
-#pragma mark - PadPassView
-
-@implementation PadPassView
-
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *v = [super hitTest:point withEvent:event];
-    return (v == self) ? nil : v;   // всё мимо кнопок уходит в игру
-}
-
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGSize W = self.bounds.size;
-    for (UIView *v in self.subviews) {
-        if ([v isKindOfClass:[PadItem class]]) {
-            PadItem *it = (PadItem *)v;
-            it.center = CGPointMake(it.nx * W.width, it.ny * W.height);
-        }
-    }
-    UIEdgeInsets in = self.safeAreaInsets;
-    gGear.frame = CGRectMake(MAX(in.left, 8.0), MAX(in.top, 6.0), 34, 34);
-    if (gPanel) {
-        CGFloat pw = MIN(340.0, W.width - 16.0);
-        CGFloat ph = MIN(330.0, W.height - 16.0);
-        gPanel.bounds = CGRectMake(0, 0, MAX(100.0, pw), MAX(100.0, ph));
-        gPanel.center = CGPointMake(W.width / 2.0, W.height / 2.0);
-    }
-}
-
-- (void)chromeToFront {
-    if (gGear) [self bringSubviewToFront:gGear];
-    if (gPanel) [self bringSubviewToFront:gPanel];
-}
-
-- (PadItem *)addKind:(NSInteger)kind key:(NSString *)key x:(CGFloat)x y:(CGFloat)y size:(CGFloat)size alpha:(CGFloat)alpha {
-    PadItem *it = [[PadItem alloc] initWithKind:(PadKind)kind key:key];
-    it.nx = MIN(1.0, MAX(0.0, x));
-    it.ny = MIN(1.0, MAX(0.0, y));
-    if (size < 30) size = (kind == PadKindButton) ? 64 : 130;
-    it.size = MIN(260.0, size);
-    it.itemAlpha = (alpha < 0.1) ? 0.6 : MIN(1.0, alpha);
-    [self addSubview:it];
-    [it refreshStyle];
-    [self chromeToFront];
-    [self setNeedsLayout];
-    return it;
-}
-
-- (void)buildDefaults {
-    [self addKind:PadKindStick  key:@"L"    x:0.13  y:0.70 size:150 alpha:0.6];
-    [self addKind:PadKindStick  key:@"R"    x:0.62  y:0.72 size:120 alpha:0.45];
-    [self addKind:PadKindButton key:@"A"    x:0.90  y:0.84 size:64  alpha:0.6];
-    [self addKind:PadKindButton key:@"B"    x:0.945 y:0.68 size:64  alpha:0.6];
-    [self addKind:PadKindButton key:@"X"    x:0.855 y:0.68 size:64  alpha:0.6];
-    [self addKind:PadKindButton key:@"Y"    x:0.90  y:0.52 size:64  alpha:0.6];
-    [self addKind:PadKindButton key:@"L1"   x:0.08  y:0.28 size:56  alpha:0.6];
-    [self addKind:PadKindButton key:@"R1"   x:0.93  y:0.28 size:56  alpha:0.6];
-    [self addKind:PadKindButton key:@"L2"   x:0.08  y:0.12 size:56  alpha:0.6];
-    [self addKind:PadKindButton key:@"R2"   x:0.93  y:0.12 size:56  alpha:0.6];
-    [self addKind:PadKindButton key:@"Opt"  x:0.40  y:0.08 size:44  alpha:0.6];
-    [self addKind:PadKindButton key:@"Menu" x:0.60  y:0.08 size:44  alpha:0.6];
-    [self addKind:PadKindButton key:@"L3"   x:0.28  y:0.88 size:44  alpha:0.5];
-    [self addKind:PadKindButton key:@"R3"   x:0.72  y:0.88 size:44  alpha:0.5];
-}
-
-- (void)removeAllItems {
-    for (UIView *v in [self.subviews copy]) {
-        if ([v isKindOfClass:[PadItem class]]) {
-            [(PadItem *)v releaseState];
-            [v removeFromSuperview];
-        }
-    }
-    gSelected = nil;
-}
-
-- (void)saveLayout {
-    NSMutableArray *arr = [NSMutableArray array];
-    for (UIView *v in self.subviews) {
-        if (![v isKindOfClass:[PadItem class]]) continue;
-        PadItem *it = (PadItem *)v;
-        [arr addObject:@{ @"k": it.key ?: @"", @"t": @(it.kind),
-                          @"x": @(it.nx), @"y": @(it.ny),
-                          @"s": @(it.size), @"a": @(it.itemAlpha) }];
-    }
-    [[NSUserDefaults standardUserDefaults] setObject:arr forKey:kLayoutKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-}
-
-- (void)loadLayout {
-    NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kLayoutKey];
-    NSInteger n = 0;
-    for (id o in arr) {
-        if (![o isKindOfClass:[NSDictionary class]]) continue;
-        NSDictionary *d = o;
-        NSString *k = d[@"k"];
-        if (![k isKindOfClass:[NSString class]] || k.length == 0) continue;
-        NSInteger t = [d[@"t"] integerValue];
-        if (t < 0 || t > 2) continue;
-        [self addKind:t key:k
-                    x:[d[@"x"] doubleValue] y:[d[@"y"] doubleValue]
-                 size:[d[@"s"] doubleValue] alpha:[d[@"a"] doubleValue]];
-        n++;
-    }
-    if (n == 0) [self buildDefaults];
-}
-
-@end
-
-static void SelectItem(PadItem *it) {
-    PadItem *old = gSelected;
-    gSelected = it;
-    old.editSelected = NO;
-    it.editSelected = YES;
-    [old refreshStyle];
-    [it refreshStyle];
-    [gCtl syncSliders];
-}
-
-#pragma mark - Панель настроек (gPanel)
-
-static UILabel *MkLabel(NSString *text, CGRect f) {
-    UILabel *l = [[UILabel alloc] initWithFrame:f];
-    l.text = text;
-    l.textColor = [UIColor whiteColor];
-    l.font = [UIFont systemFontOfSize:13];
-    return l;
-}
-
-static UIButton *MkBtn(NSString *title, CGRect f, id target, SEL sel, NSInteger tag) {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = f;
-    b.tag = tag;
-    [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    b.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.15];
-    b.layer.cornerRadius = 8;
-    [b addTarget:target action:sel forControlEvents:UIControlEventTouchUpInside];
-    return b;
-}
-
-@implementation PadCtl
-
-- (void)buildChrome {
-    // Кнопка-шестерёнка
-    gGear = [UIButton buttonWithType:UIButtonTypeCustom];
-    gGear.frame = CGRectMake(8, 6, 34, 34);
-    [gGear setTitle:@"⚙︎" forState:UIControlStateNormal];
-    [gGear setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    gGear.titleLabel.font = [UIFont systemFontOfSize:20];
-    gGear.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
-    gGear.layer.cornerRadius = 17;
-    gGear.alpha = 0.55;
-    [gGear addTarget:self action:@selector(gearTapped) forControlEvents:UIControlEventTouchUpInside];
-    [gRoot addSubview:gGear];
-
-    // Панель
-    gPanel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 340, 330)];
-    gPanel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.93];
-    gPanel.layer.cornerRadius = 14;
-    gPanel.clipsToBounds = YES;
-    gPanel.hidden = YES;
-
-    UIScrollView *sv = [[UIScrollView alloc] initWithFrame:gPanel.bounds];
-    sv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [gPanel addSubview:sv];
-
-    CGFloat y = 10;
-    UILabel *title = MkLabel(@"Раскладка GTA 4", CGRectMake(12, y, 316, 22));
-    title.font = [UIFont boldSystemFontOfSize:16];
-    [sv addSubview:title];
-    y += 30;
-
-    [sv addSubview:MkLabel(@"Редактор (двигать / менять)", CGRectMake(12, y, 230, 30))];
-    self.editSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(270, y, 51, 31)];
-    [self.editSwitch addTarget:self action:@selector(editChanged:) forControlEvents:UIControlEventValueChanged];
-    [sv addSubview:self.editSwitch];
-    y += 38;
-
-    self.selLabel = MkLabel(@"", CGRectMake(12, y, 316, 20));
-    self.selLabel.textColor = [UIColor yellowColor];
-    [sv addSubview:self.selLabel];
-    y += 24;
-
-    [sv addSubview:MkLabel(@"Размер", CGRectMake(12, y, 70, 28))];
-    self.sizeSlider = [[UISlider alloc] initWithFrame:CGRectMake(84, y, 240, 28)];
-    self.sizeSlider.minimumValue = 36;
-    self.sizeSlider.maximumValue = 240;
-    [self.sizeSlider addTarget:self action:@selector(sizeChanged:) forControlEvents:UIControlEventValueChanged];
-    [sv addSubview:self.sizeSlider];
-    y += 34;
-
-    [sv addSubview:MkLabel(@"Прозрачн.", CGRectMake(12, y, 70, 28))];
-    self.alphaSlider = [[UISlider alloc] initWithFrame:CGRectMake(84, y, 240, 28)];
-    self.alphaSlider.minimumValue = 0.1;
-    self.alphaSlider.maximumValue = 1.0;
-    [self.alphaSlider addTarget:self action:@selector(alphaChanged:) forControlEvents:UIControlEventValueChanged];
-    [sv addSubview:self.alphaSlider];
-    y += 40;
-
-    CGFloat bw = 74, gap = 6;
-    [sv addSubview:MkBtn(@"Сохр.",  CGRectMake(12, y, bw, 32), self, @selector(saveTapped), 0)];
-    [sv addSubview:MkBtn(@"Сброс",  CGRectMake(12 + (bw + gap), y, bw, 32), self, @selector(resetTapped), 0)];
-    [sv addSubview:MkBtn(@"Удалить", CGRectMake(12 + 2 * (bw + gap), y, bw, 32), self, @selector(deleteTapped), 0)];
-    [sv addSubview:MkBtn(@"Закрыть", CGRectMake(12 + 3 * (bw + gap), y, bw, 32), self, @selector(closeTapped), 0)];
-    y += 42;
-
-    [sv addSubview:MkLabel(@"Добавить элемент:", CGRectMake(12, y, 316, 20))];
-    y += 24;
-
-    NSArray *specs = AddSpecs();
-    CGFloat cw = 100, ch = 32;
-    for (NSUInteger i = 0; i < specs.count; i++) {
-        NSUInteger col = i % 3, row = i / 3;
-        CGRect f = CGRectMake(12 + col * (cw + 8), y + row * (ch + 6), cw, ch);
-        [sv addSubview:MkBtn(specs[i][0], f, self, @selector(addTapped:), (NSInteger)i)];
-    }
-    NSUInteger rows = (specs.count + 2) / 3;
-    y += rows * (ch + 6) + 10;
-    sv.contentSize = CGSizeMake(340, y);
-
-    [gRoot addSubview:gPanel];
-    [self syncSliders];
-}
-
-- (void)syncSliders {
-    PadItem *s = gSelected;
-    self.selLabel.text = s ? [NSString stringWithFormat:@"Выбран: %@", [s displayName]]
-                           : @"Выбран: — (включи редактор и тапни по элементу)";
-    self.sizeSlider.enabled = (s != nil);
-    self.alphaSlider.enabled = (s != nil);
-    if (s) {
-        self.sizeSlider.value = (float)s.size;
-        self.alphaSlider.value = (float)s.itemAlpha;
-    }
-}
-
-- (void)setEdit:(BOOL)on {
-    ReleaseAllItems();
-    gEditMode = on;
-    self.editSwitch.on = on;
-    for (UIView *v in gRoot.subviews) {
-        if ([v isKindOfClass:[PadItem class]]) [(PadItem *)v refreshStyle];
-    }
-    [gRoot setNeedsLayout];
-}
-
-- (void)editChanged:(UISwitch *)sw { [self setEdit:sw.on]; }
-
-- (void)sizeChanged:(UISlider *)s {
-    if (!gSelected) return;
-    gSelected.size = s.value;
-    [gSelected refreshStyle];
-    [gRoot saveLayout];
-}
-
-- (void)alphaChanged:(UISlider *)s {
-    if (!gSelected) return;
-    gSelected.itemAlpha = s.value;
-    [gSelected refreshStyle];
-    [gRoot saveLayout];
-}
-
-- (void)addTapped:(UIButton *)b {
-    NSArray *specs = AddSpecs();
-    if (b.tag < 0 || (NSUInteger)b.tag >= specs.count) return;
-    NSArray *sp = specs[b.tag];
-    NSInteger kind = [sp[1] integerValue];
-    CGFloat size = (kind == PadKindButton) ? 64 : 130;
-    PadItem *it = [gRoot addKind:kind key:sp[2] x:0.5 y:0.5 size:size alpha:0.6];
-    if (!gEditMode) [self setEdit:YES];
-    SelectItem(it);
-    [gRoot saveLayout];
-}
-
-- (void)saveTapped { [gRoot saveLayout]; }
-
-- (void)resetTapped {
-    ReleaseAllItems();
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kLayoutKey];
-    [gRoot removeAllItems];
-    [gRoot buildDefaults];
-    [gRoot chromeToFront];
-    [self syncSliders];
-    [gRoot saveLayout];
-}
-
-- (void)deleteTapped {
-    PadItem *s = gSelected;
-    if (!s) return;
-    [s releaseState];
-    [s removeFromSuperview];
-    gSelected = nil;
-    [gRoot saveLayout];
-    [self syncSliders];
-}
-
-- (void)closeTapped {
-    [self setEdit:NO];
-    gPanel.hidden = YES;
-    [gRoot saveLayout];
-}
-
-- (void)gearTapped {
-    gPanel.hidden = !gPanel.hidden;
-    [gRoot chromeToFront];
-    if (!gPanel.hidden) [self syncSliders];
-}
-
-@end
-
-#pragma mark - Виртуальный контроллер и привязка оверлея
-
-static void SetupVirtualController(void) {
-    if (gVC) return;
-    if (!ActiveScene()) return;
-
-    GCVirtualControllerConfiguration *cfg = [[GCVirtualControllerConfiguration alloc] init];
-    NSMutableSet *els = [NSMutableSet set];
-    NSArray *names = @[
-        GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
-        GCInputLeftShoulder, GCInputRightShoulder,
-        GCInputLeftTrigger, GCInputRightTrigger,
-        GCInputDirectionPad,
-        GCInputLeftThumbstick, GCInputRightThumbstick,
-        GCInputButtonMenu, GCInputButtonOptions,
-        GCInputLeftThumbstickButton, GCInputRightThumbstickButton
-    ];
-    for (id n in names) {
-        if (n) [els addObject:n];
-    }
-    cfg.elements = els;
-
-    gVC = [[GCVirtualController alloc] initWithConfiguration:cfg];
-    [gVC connectWithReplyHandler:^(NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            HideSystemWindows();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ HideSystemWindows(); });
-        });
-    }];
-}
-
 static void AttachOverlay(void) {
     UIWindow *kw = FindKeyWindow();
     if (!kw) return;
-
-    if (!gRoot) {
-        gRoot = [[PadPassView alloc] initWithFrame:CGRectZero];
-        gRoot.backgroundColor = [UIColor clearColor];
-        gRoot.multipleTouchEnabled = YES;
-        gCtl = [[PadCtl alloc] init];
-        [gRoot loadLayout];
-        [gCtl buildChrome];
-    }
-
+    if (!gRoot) gRoot = [[PadPassView alloc] initWithFrame:kw.bounds];
     if (gRoot.superview != kw) {
         [gRoot removeFromSuperview];
-        gRoot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         gRoot.frame = kw.bounds;
         [kw addSubview:gRoot];
-    } else if (!CGRectEqualToRect(gRoot.frame, kw.bounds)) {
-        gRoot.frame = kw.bounds;
     }
+    if (!CGRectEqualToRect(gRoot.frame, kw.bounds)) gRoot.frame = kw.bounds;
+    [kw bringSubviewToFront:gRoot];
+}
 
-    if (kw.subviews.lastObject != gRoot) [kw bringSubviewToFront:gRoot];
-    [gRoot chromeToFront];
-
+static void Tick(void) {
+    SetupVC();
+    TryRegister();
+    AttachOverlay();
     HideSystemWindows();
 }
 
-static void RefreshOverlay(void) {
-    if (!UIApplication.sharedApplication) return;
-    SetupVirtualController();
-    AttachOverlay();
-}
-
 __attribute__((constructor))
-static void TweakInit(void) {
-    @autoreleasepool {
-        gState = [NSMutableDictionary dictionary];
-        gLastPressed = [NSMutableDictionary dictionary];
-        InstallHooks();
+static void PadInit(void) {
+    gLock = [NSObject new];
+    gState = [NSMutableDictionary new];
+    gElems = [NSMutableDictionary new];
+    gElemKeys = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory)
+                                      valueOptions:NSPointerFunctionsStrongMemory];
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-            NSOperationQueue *mq = [NSOperationQueue mainQueue];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        Tick();
+        NSTimer *t = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *tm) { Tick(); }];
+        [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
 
-            void (^onActive)(NSNotification *) = ^(NSNotification *n) {
-                RefreshOverlay();
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{ RefreshOverlay(); });
-            };
-            [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:mq usingBlock:onActive];
-            [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:mq usingBlock:onActive];
-            [nc addObserverForName:UISceneDidActivateNotification object:nil queue:mq usingBlock:onActive];
-
-            NSTimer *timer = [NSTimer timerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) {
-                RefreshOverlay();
-            }];
-            [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-
-            RefreshOverlay();
-        });
-    }
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        void (^again)(NSNotification *) = ^(NSNotification *n) {
+            Tick();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ Tick(); });
+        };
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+                         queue:[NSOperationQueue mainQueue] usingBlock:again];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil
+                         queue:[NSOperationQueue mainQueue] usingBlock:again];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil
+                         queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            for (PadItem *it in gRoot.items) [it releaseInput];   // отпустить всё при сворачивании
+        }];
+    });
 }
