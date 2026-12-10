@@ -5,7 +5,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: clang -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework Foundation -framework UIKit -weak_framework GameController Tweak.m -o VirtualPad.dylib
+      - run: clang -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -weak_framework GameController Tweak.m -o VirtualPad.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: VirtualPad-dylib
