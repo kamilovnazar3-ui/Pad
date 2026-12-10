@@ -19,13 +19,13 @@ static NSString *const kLayoutKey = @"PadLayoutV2";
 @end
 
 
-@interface PadItem : UIView <UIGestureRecognizerDelegate>
+@interface PadItem : UIView
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic) CGFloat fx, fy, diameter, opac;
 @property (nonatomic, strong) UITouch *activeTouch;
 @property (nonatomic) BOOL inputActive;
 @property (nonatomic, strong) UIView *knob;
-@property (nonatomic, strong) UIPanGestureRecognizer *stickPan;
+@property (nonatomic, copy) NSString *activeInputKey;
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic) CGPoint grab;
 - (instancetype)initWithKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a;
@@ -35,7 +35,6 @@ static NSString *const kLayoutKey = @"PadLayoutV2";
 - (void)setSel:(BOOL)s;
 - (void)setPressedUI:(BOOL)p;
 - (void)updateStickAtPoint:(CGPoint)p;
-- (void)handleStickPan:(UIPanGestureRecognizer *)pan;
 - (UITouch *)myTouch:(NSSet<UITouch *> *)touches;
 - (void)validateTouch;
 @end
@@ -101,7 +100,7 @@ static void PadUpdateDpad(void) {
     if (PadOwnersForKey(@"RIGHT").allObjects.count) x += 1;
     if (PadOwnersForKey(@"UP").allObjects.count) y += 1;
     if (PadOwnersForKey(@"DOWN").allObjects.count) y -= 1;
-    if (x && y) { x *= 0.70710678f; y *= 0.70710678f; }
+    // Keep full digital magnitude on both axes for reliable diagonal D-pad presses.
     PadVCSetPosition(gVC, CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f), GCInputDirectionPad);
 }
 
@@ -208,16 +207,6 @@ static NSString *PadLabel(NSString *k) {
         _knob.backgroundColor = [UIColor colorWithWhite:1 alpha:0.5];
         [self addSubview:_knob];
 
-        // Use a pan recognizer for analog sticks. UIKit reliably reports
-        // ended/cancelled states even when the finger leaves the stick bounds.
-        _stickPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleStickPan:)];
-        _stickPan.delegate = self;
-        _stickPan.minimumNumberOfTouches = 1;
-        _stickPan.maximumNumberOfTouches = 1;
-        _stickPan.cancelsTouchesInView = NO;
-        _stickPan.delaysTouchesBegan = NO;
-        _stickPan.delaysTouchesEnded = NO;
-        [self addGestureRecognizer:_stickPan];
     } else {
         _label = [UILabel new]; _label.userInteractionEnabled = NO;
         _label.textAlignment = NSTextAlignmentCenter; _label.textColor = UIColor.whiteColor;
@@ -238,14 +227,16 @@ static NSString *PadLabel(NSString *k) {
 - (void)setPressedUI:(BOOL)p { if (![self isStick]) self.backgroundColor = [UIColor colorWithWhite:1 alpha:(p ? 0.5 : 0.15)]; }
 - (void)didMoveToWindow { [super didMoveToWindow]; if (!self.window) [self releaseInput]; }
 - (void)releaseInput {
-    BOOL wasActive = _inputActive;
-    _inputActive = NO; _activeTouch = nil;
-    if (!wasActive) return;
+    _inputActive = NO;
+    _activeTouch = nil;
     if ([self isStick]) {
-        _knob.center = CGPointMake(_diameter/2, _diameter/2);
+        if (_knob) _knob.center = CGPointMake(_diameter/2, _diameter/2);
         PadReleaseStickForOwner(self, [_key isEqualToString:@"LS"]);
     } else {
-        [self setPressedUI:NO]; PadSetButtonForOwner(self, _key, NO);
+        NSString *pressedKey = _activeInputKey ?: _key;
+        if (pressedKey.length) PadSetButtonForOwner(self, pressedKey, NO);
+        _activeInputKey = nil;
+        [self setPressedUI:NO];
     }
 }
 - (void)validateTouch {
@@ -255,6 +246,7 @@ static NSString *PadLabel(NSString *k) {
 }
 - (void)updateStickAtPoint:(CGPoint)p {
     CGFloat r = self.bounds.size.width / 2;
+    if (r < 1) return;
     CGFloat dx = p.x-r, dy = p.y-r, len = hypot(dx,dy);
     if (len > r && len > 0) { dx *= r/len; dy *= r/len; }
     _knob.center = CGPointMake(r+dx, r+dy);
@@ -262,62 +254,84 @@ static NSString *PadLabel(NSString *k) {
     if (hypotf(x,y) < 0.06f) x = y = 0;
     PadSetStickForOwner(self, [_key isEqualToString:@"LS"], x, y);
 }
-- (void)handleStickPan:(UIPanGestureRecognizer *)pan {
-    if (gEdit) return;
-    switch (pan.state) {
-        case UIGestureRecognizerStateBegan:
-        case UIGestureRecognizerStateChanged:
-            _inputActive = YES;
-            [self updateStickAtPoint:[pan locationInView:self]];
-            break;
-        case UIGestureRecognizerStateEnded:
-        case UIGestureRecognizerStateCancelled:
-        case UIGestureRecognizerStateFailed:
-            [self releaseInput];
-            break;
-        default:
-            break;
-    }
-}
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
- shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    // Allow left and right sticks to be operated at the same time.
-    return YES;
-}
 - (UITouch *)myTouch:(NSSet<UITouch *> *)touches {
     return (_activeTouch && [touches containsObject:_activeTouch]) ? _activeTouch : nil;
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_activeTouch) return;
     UITouch *t = nil;
-    for (UITouch *x in touches) if (x.view == self) { t = x; break; }
+    for (UITouch *x in touches) {
+        if (x.view == self) { t = x; break; }
+    }
     if (!t) return;
-    if ([self isStick] && !gEdit) return;
+
     _activeTouch = t;
     if (gEdit) {
-        gSel = self; CGPoint p = [t locationInView:self.superview];
-        _grab = CGPointMake(p.x-self.center.x, p.y-self.center.y); [gRoot refreshSelection];
-    } else { _inputActive = YES; [self setPressedUI:YES]; PadSetButtonForOwner(self, _key, YES); }
-}
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *t = [self myTouch:touches]; if (!t) return;
-    if (gEdit) {
-        UIView *sv = self.superview; CGPoint p = [t locationInView:sv];
-        CGFloat w = MAX(1, sv.bounds.size.width), h = MAX(1, sv.bounds.size.height);
-        CGFloat cx = MAX(0, MIN(w, p.x-_grab.x)), cy = MAX(0, MIN(h, p.y-_grab.y));
-        self.center = CGPointMake(cx,cy); _fx = cx/w; _fy = cy/h;
+        gSel = self;
+        CGPoint p = [t locationInView:self.superview];
+        _grab = CGPointMake(p.x-self.center.x, p.y-self.center.y);
+        [gRoot refreshSelection];
+        return;
+    }
+
+    _inputActive = YES;
+    if ([self isStick]) {
+        [self updateStickAtPoint:[t locationInView:self]];
+    } else {
+        _activeInputKey = _key;
+        [self setPressedUI:YES];
+        PadSetButtonForOwner(self, _activeInputKey, YES);
     }
 }
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    UITouch *t = [self myTouch:touches];
+    if (!t) return;
+
+    if (gEdit) {
+        UIView *sv = self.superview;
+        CGPoint p = [t locationInView:sv];
+        CGFloat w = MAX(1, sv.bounds.size.width), h = MAX(1, sv.bounds.size.height);
+        CGFloat cx = MAX(0, MIN(w, p.x-_grab.x));
+        CGFloat cy = MAX(0, MIN(h, p.y-_grab.y));
+        self.center = CGPointMake(cx,cy);
+        _fx = cx/w; _fy = cy/h;
+        return;
+    }
+
+    if ([self isStick]) {
+        [self updateStickAtPoint:[t locationInView:self]];
+        return;
+    }
+
+    if (PadIsDpadKey(_key)) {
+        CGPoint p = [t locationInView:self.superview];
+        UIView *hit = [self.superview hitTest:p withEvent:nil];
+        NSString *nextKey = ([hit isKindOfClass:PadItem.class] &&
+                             PadIsDpadKey(((PadItem *)hit).key))
+                            ? ((PadItem *)hit).key : nil;
+        if (![(nextKey ?: @"") isEqualToString:(_activeInputKey ?: @"")]) {
+            if (_activeInputKey) PadSetButtonForOwner(self, _activeInputKey, NO);
+            _activeInputKey = [nextKey copy];
+            if (_activeInputKey) PadSetButtonForOwner(self, _activeInputKey, YES);
+            [self setPressedUI:(_activeInputKey != nil)];
+        }
+    }
+}
+
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if ([self isStick] && !gEdit) return;
     if (![self myTouch:touches]) return;
-    if (gEdit) { _activeTouch = nil; return; }
+    if (gEdit) {
+        _activeTouch = nil;
+        return;
+    }
     [self releaseInput];
 }
+
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if ([self isStick] && !gEdit) return;
     if (![self myTouch:touches]) return;
-    if (gEdit) _activeTouch = nil; else [self releaseInput];
+    if (gEdit) _activeTouch = nil;
+    else [self releaseInput];
 }
 @end
 
@@ -370,7 +384,6 @@ static NSString *PadLabel(NSString *k) {
     gEdit=s.on;
     for (PadItem *it in _items) {
         [it releaseInput];
-        if (it.stickPan) it.stickPan.enabled = !gEdit;
     }
     [self refreshSelection];
 }
