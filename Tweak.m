@@ -97,23 +97,17 @@ static NSHashTable<PadItem *> *PadOwnersForKey(NSString *key) {
 }
 
 static void PadUpdateDpad(void) {
-    // Emulate the D-pad through the already-working main controller's left stick.
-    // While any D-pad direction is held, it temporarily takes priority over LS.
-    if (!gVC || !gVCConnected || !gVC.controller) return;
+    // Send the four virtual buttons to the dedicated D-pad controller.
+    // Direction-pad coordinates use the 0...1 range, with (0.5, 0.5) neutral.
+    if (!gDpadVC || !gDpadVCConnected || !gDpadVC.controller) return;
     float x = 0, y = 0;
     if (PadOwnersForKey(@"LEFT").allObjects.count) x -= 1;
     if (PadOwnersForKey(@"RIGHT").allObjects.count) x += 1;
     if (PadOwnersForKey(@"UP").allObjects.count) y += 1;
     if (PadOwnersForKey(@"DOWN").allObjects.count) y -= 1;
 
-    if (x != 0 || y != 0) {
-        // Full-scale axes make the emulated direction unambiguous to the game.
-        PadVCSetPosition(gVC, CGPointMake(x, y), GCInputLeftThumbstick);
-    } else {
-        // Restore the physical left-stick position after the D-pad is released.
-        NSValue *saved = gStickPositions[@"LS"];
-        PadVCSetPosition(gVC, saved ? saved.CGPointValue : CGPointZero, GCInputLeftThumbstick);
-    }
+    CGPoint position = CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f);
+    PadVCSetPosition(gDpadVC, position, GCInputDirectionPad);
 }
 
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
@@ -144,12 +138,7 @@ static void PadSetStickForOwner(PadItem *owner, BOOL left, float x, float y) {
     CGPoint p = CGPointMake(x, y);
     gStickPositions[key] = [NSValue valueWithCGPoint:p];
     if (gVC && gVCConnected && gVC.controller) {
-        BOOL dpadHeld = PadOwnersForKey(@"UP").allObjects.count ||
-                        PadOwnersForKey(@"DOWN").allObjects.count ||
-                        PadOwnersForKey(@"LEFT").allObjects.count ||
-                        PadOwnersForKey(@"RIGHT").allObjects.count;
-        if (left && dpadHeld) PadUpdateDpad();
-        else PadVCSetPosition(gVC, p, element);
+        PadVCSetPosition(gVC, p, element);
     }
 }
 
@@ -196,6 +185,9 @@ static void PadForceReleaseAll(void) {
             NSString *element = ButtonElementForKey(key);
             if (element) PadVCSetButton(gVC, 0, element);
         }
+    }
+    if (gDpadVC && gDpadVCConnected && gDpadVC.controller) {
+        PadVCSetPosition(gDpadVC, CGPointMake(0.5f, 0.5f), GCInputDirectionPad);
     }
 }
 
@@ -529,8 +521,8 @@ static void ConnectDpadVirtualController(void) {
 }
 
 static void SetupVC(void) {
-    // One controller only: sticks, buttons, START and D-pad emulation share it.
     ConnectMainVirtualController();
+    ConnectDpadVirtualController();
 }
 
 #pragma mark - Overlay
@@ -580,6 +572,9 @@ __attribute__((constructor)) static void PadInit(void) {
                 GCController *gone=n.object;
                 if (gVC && gone==gVC.controller) {
                     gVCConnected=NO; gVC=nil; gVCConnecting=NO;
+                }
+                if (gDpadVC && gone==gDpadVC.controller) {
+                    gDpadVCConnected=NO; gDpadVC=nil; gDpadVCConnecting=NO;
                 }
                 PadForceReleaseAll(); SetupVC();
             }];
