@@ -124,7 +124,12 @@ static void PadSetStickForOwner(PadItem *owner, BOOL left, float x, float y) {
     NSString *key = left ? @"LS" : @"RS";
     NSString *element = left ? GCInputLeftThumbstick : GCInputRightThumbstick;
     gStickOwners[key] = owner;
-    CGPoint p = CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f);
+    // Apple’s custom-thumbstick example passes normalized axis values directly
+    // in the -1...+1 range. CGPointZero is the neutral thumbstick position.
+    // Do NOT convert stick axes to 0...1: that creates a permanent +0.5 drift.
+    x = MAX(-1.0f, MIN(1.0f, x));
+    y = MAX(-1.0f, MIN(1.0f, y));
+    CGPoint p = CGPointMake(x, y);
     gStickPositions[key] = [NSValue valueWithCGPoint:p];
     if (gVC && gVCConnected && gVC.controller) {
         PadVCSetPosition(gVC, p, element);
@@ -139,7 +144,7 @@ static void PadReleaseStickForOwner(PadItem *owner, BOOL left) {
     [gStickPositions removeObjectForKey:key];
     NSString *element = left ? GCInputLeftThumbstick : GCInputRightThumbstick;
     if (gVC && gVCConnected && gVC.controller) {
-        PadVCSetPosition(gVC, CGPointMake(0.5f, 0.5f), element);
+        PadVCSetPosition(gVC, CGPointZero, element);
     }
 }
 
@@ -153,11 +158,11 @@ static void PadResendInputs(void) {
         if (gStickPositions[@"LS"])
             PadVCSetPosition(gVC, gStickPositions[@"LS"].CGPointValue, GCInputLeftThumbstick);
         else
-            PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputLeftThumbstick);
+            PadVCSetPosition(gVC, CGPointZero, GCInputLeftThumbstick);
         if (gStickPositions[@"RS"])
             PadVCSetPosition(gVC, gStickPositions[@"RS"].CGPointValue, GCInputRightThumbstick);
         else
-            PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputRightThumbstick);
+            PadVCSetPosition(gVC, CGPointZero, GCInputRightThumbstick);
         PadUpdateDpad();
     }
 }
@@ -168,8 +173,8 @@ static void PadForceReleaseAll(void) {
     [gStickOwners removeAllObjects];
     [gStickPositions removeAllObjects];
     if (gVC && gVCConnected && gVC.controller) {
-        PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputLeftThumbstick);
-        PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputRightThumbstick);
+        PadVCSetPosition(gVC, CGPointZero, GCInputLeftThumbstick);
+        PadVCSetPosition(gVC, CGPointZero, GCInputRightThumbstick);
         for (NSString *key in @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2"]) {
             NSString *element = ButtonElementForKey(key);
             if (element) PadVCSetButton(gVC, 0, element);
