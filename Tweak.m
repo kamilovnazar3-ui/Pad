@@ -323,3 +323,50 @@ static void reconnectPad(void) {
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) { reconnectPad(); }];
 }
 @end
+static void reconnectPad(void) {
+    if (@available(iOS 15.0, *)) {
+        installHooks();
+        if (!gVC) {
+            GCVirtualControllerConfiguration *cfg = [[GCVirtualControllerConfiguration alloc] init];
+            cfg.elements = [NSSet setWithObjects:GCInputDirectionPad, GCInputRightThumbstick, GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY, GCInputLeftShoulder, GCInputRightShoulder, GCInputLeftTrigger, GCInputRightTrigger, nil];
+            gVC = [[GCVirtualController alloc] initWithConfiguration:cfg];
+            [gVC connectWithReplyHandler:nil];
+        }
+        UIWindow *tw = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] && s.activationState == UISceneActivationStateForegroundActive) {
+                UIWindowScene *ws = (UIWindowScene *)s;
+                for (UIWindow *w in ws.windows) {
+                    NSString *cls = NSStringFromClass([w class]);
+                    if ([cls containsString:@"GCController"] || [cls containsString:@"VirtualGameController"]) {
+                        w.alpha = 0.0f;
+                        w.userInteractionEnabled = NO;
+                    } else if (!w.hidden && w.bounds.size.width > 100) {
+                        tw = w;
+                    }
+                }
+            }
+        }
+        if (tw) {
+            if (!gOv) {
+                buildUI(tw);
+            } else if (gOv.superview != tw) {
+                [gOv removeFromSuperview];
+                gOv.frame = tw.bounds;
+                [tw addSubview:gOv];
+            }
+            [tw bringSubviewToFront:gOv];
+        }
+    }
+}
+
+@interface PadLoader : NSObject
+@end
+@implementation PadLoader
++(void)load {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        reconnectPad();
+        [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) { reconnectPad(); }];
+    });
+}
+@end
