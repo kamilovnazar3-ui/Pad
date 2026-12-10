@@ -18,6 +18,26 @@ static NSString *const kLayoutKey = @"PadLayoutV2";
 - (void)refreshSelection;
 @end
 
+
+@interface PadItem : UIView
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic) CGFloat fx, fy, diameter, opac;
+@property (nonatomic, strong) UITouch *activeTouch;
+@property (nonatomic) BOOL inputActive;
+@property (nonatomic, strong) UIView *knob;
+@property (nonatomic, strong) UILabel *label;
+@property (nonatomic) CGPoint grab;
+- (instancetype)initWithKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a;
+- (BOOL)isStick;
+- (void)applyStyle;
+- (void)releaseInput;
+- (void)setSel:(BOOL)s;
+- (void)setPressedUI:(BOOL)p;
+- (void)updateStick:(UITouch *)t;
+- (UITouch *)myTouch:(NSSet<UITouch *> *)touches;
+- (void)validateTouch;
+@end
+
 static PadPassView *gRoot;
 static UIView *gPanel;
 static BOOL gEdit;
@@ -30,6 +50,22 @@ static BOOL gVCConnected, gDpadVCConnected;
 static NSMutableDictionary<NSString *, NSHashTable<PadItem *> *> *gButtonOwners;
 static NSMutableDictionary<NSString *, PadItem *> *gStickOwners;
 static NSMutableDictionary<NSString *, NSValue *> *gStickPositions;
+
+// GCVirtualController input injection methods were introduced in iOS 17.
+// The deployment target remains iOS 15, so guard every call at runtime.
+static void PadVCSetPosition(GCVirtualController *vc, CGPoint position, NSString *element) {
+    if (!vc || !element) return;
+    if (@available(iOS 17.0, *)) {
+        [vc setPosition:position forDirectionPadElement:element];
+    }
+}
+
+static void PadVCSetButton(GCVirtualController *vc, CGFloat value, NSString *element) {
+    if (!vc || !element) return;
+    if (@available(iOS 17.0, *)) {
+        [vc setValue:value forButtonElement:element];
+    }
+}
 
 static NSString *ButtonElementForKey(NSString *key) {
     static NSDictionary *map;
@@ -65,8 +101,7 @@ static void PadUpdateDpad(void) {
     if (PadOwnersForKey(@"UP").allObjects.count) y += 1;
     if (PadOwnersForKey(@"DOWN").allObjects.count) y -= 1;
     if (x && y) { x *= 0.70710678f; y *= 0.70710678f; }
-    [gDpadVC setPosition:CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f)
-                    forDirectionPadElement:GCInputDirectionPad];
+    PadVCSetPosition(gDpadVC, CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f), GCInputDirectionPad);
 }
 
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
@@ -80,7 +115,7 @@ static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
     }
     NSString *element = ButtonElementForKey(key);
     if (element && gVC && gVCConnected && gVC.controller) {
-        [gVC setValue:(owners.allObjects.count ? 1.0 : 0.0) forButtonElement:element];
+        PadVCSetButton(gVC, (owners.allObjects.count ? 1.0 : 0.0), element);
     }
 }
 
@@ -92,7 +127,7 @@ static void PadSetStickForOwner(PadItem *owner, BOOL left, float x, float y) {
     CGPoint p = CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f);
     gStickPositions[key] = [NSValue valueWithCGPoint:p];
     if (gVC && gVCConnected && gVC.controller) {
-        [gVC setPosition:p forDirectionPadElement:element];
+        PadVCSetPosition(gVC, p, element);
     }
 }
 
@@ -104,7 +139,7 @@ static void PadReleaseStickForOwner(PadItem *owner, BOOL left) {
     [gStickPositions removeObjectForKey:key];
     NSString *element = left ? GCInputLeftThumbstick : GCInputRightThumbstick;
     if (gVC && gVCConnected && gVC.controller) {
-        [gVC setPosition:CGPointMake(0.5f, 0.5f) forDirectionPadElement:element];
+        PadVCSetPosition(gVC, CGPointMake(0.5f, 0.5f), element);
     }
 }
 
@@ -113,16 +148,16 @@ static void PadResendInputs(void) {
         for (NSString *key in @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2"]) {
             NSString *element = ButtonElementForKey(key);
             BOOL down = PadOwnersForKey(key).allObjects.count > 0;
-            if (element) [gVC setValue:(down ? 1.0 : 0.0) forButtonElement:element];
+            if (element) PadVCSetButton(gVC, (down ? 1.0 : 0.0), element);
         }
         if (gStickPositions[@"LS"])
-            [gVC setPosition:gStickPositions[@"LS"].CGPointValue forDirectionPadElement:GCInputLeftThumbstick];
+            PadVCSetPosition(gVC, gStickPositions[@"LS"].CGPointValue, GCInputLeftThumbstick);
         else
-            [gVC setPosition:CGPointMake(0.5, 0.5) forDirectionPadElement:GCInputLeftThumbstick];
+            PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputLeftThumbstick);
         if (gStickPositions[@"RS"])
-            [gVC setPosition:gStickPositions[@"RS"].CGPointValue forDirectionPadElement:GCInputRightThumbstick];
+            PadVCSetPosition(gVC, gStickPositions[@"RS"].CGPointValue, GCInputRightThumbstick);
         else
-            [gVC setPosition:CGPointMake(0.5, 0.5) forDirectionPadElement:GCInputRightThumbstick];
+            PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputRightThumbstick);
     }
     PadUpdateDpad();
 }
@@ -133,15 +168,15 @@ static void PadForceReleaseAll(void) {
     [gStickOwners removeAllObjects];
     [gStickPositions removeAllObjects];
     if (gVC && gVCConnected && gVC.controller) {
-        [gVC setPosition:CGPointMake(0.5, 0.5) forDirectionPadElement:GCInputLeftThumbstick];
-        [gVC setPosition:CGPointMake(0.5, 0.5) forDirectionPadElement:GCInputRightThumbstick];
+        PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputLeftThumbstick);
+        PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputRightThumbstick);
         for (NSString *key in @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2"]) {
             NSString *element = ButtonElementForKey(key);
-            if (element) [gVC setValue:0 forButtonElement:element];
+            if (element) PadVCSetButton(gVC, 0, element);
         }
     }
     if (gDpadVC && gDpadVCConnected && gDpadVC.controller)
-        [gDpadVC setPosition:CGPointMake(0.5, 0.5) forDirectionPadElement:GCInputDirectionPad];
+        PadVCSetPosition(gDpadVC, CGPointMake(0.5, 0.5), GCInputDirectionPad);
 }
 
 static NSArray<NSString *> *AllKeys(void) {
@@ -156,24 +191,7 @@ static NSString *PadLabel(NSString *k) {
     return m[k] ?: k;
 }
 
-@interface PadItem : UIView
-@property (nonatomic, copy) NSString *key;
-@property (nonatomic) CGFloat fx, fy, diameter, opac;
-@property (nonatomic, strong) UITouch *activeTouch;
-@property (nonatomic) BOOL inputActive;
-@property (nonatomic, strong) UIView *knob;
-@property (nonatomic, strong) UILabel *label;
-@property (nonatomic) CGPoint grab;
-- (instancetype)initWithKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a;
-- (BOOL)isStick;
-- (void)applyStyle;
-- (void)releaseInput;
-- (void)setSel:(BOOL)s;
-- (void)setPressedUI:(BOOL)p;
-- (void)updateStick:(UITouch *)t;
-- (UITouch *)myTouch:(NSSet<UITouch *> *)touches;
-- (void)validateTouch;
-@end
+
 
 @implementation PadItem
 - (instancetype)initWithKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a {
@@ -358,7 +376,8 @@ static NSString *PadLabel(NSString *k) {
 static GCVirtualController *CreateVirtualController(NSSet<NSString *> *elements, NSString *tag) {
     if (@available(iOS 15.0, *)) {
         GCVirtualControllerConfiguration *cfg=[GCVirtualControllerConfiguration new];
-        cfg.elements=elements; cfg.hidden=YES;
+        cfg.elements=elements;
+        if (@available(iOS 17.0, *)) cfg.hidden=YES;
         @try { return [[GCVirtualController alloc] initWithConfiguration:cfg]; }
         @catch (NSException *e) { NSLog(@"[Pad] %@ init failed: %@",tag,e.reason); return nil; }
     }
