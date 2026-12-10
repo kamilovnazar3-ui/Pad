@@ -44,9 +44,8 @@ static BOOL gEdit;
 static PadItem *gSel;
 
 static GCVirtualController *gVC;
-static GCVirtualController *gDpadVC;
-static BOOL gVCConnecting, gDpadVCConnecting;
-static BOOL gVCConnected, gDpadVCConnected;
+static BOOL gVCConnecting;
+static BOOL gVCConnected;
 static NSMutableDictionary<NSString *, NSHashTable<PadItem *> *> *gButtonOwners;
 static NSMutableDictionary<NSString *, PadItem *> *gStickOwners;
 static NSMutableDictionary<NSString *, NSValue *> *gStickPositions;
@@ -94,14 +93,14 @@ static NSHashTable<PadItem *> *PadOwnersForKey(NSString *key) {
 }
 
 static void PadUpdateDpad(void) {
-    if (!gDpadVC || !gDpadVCConnected || !gDpadVC.controller) return;
+    if (!gVC || !gVCConnected || !gVC.controller) return;
     float x = 0, y = 0;
     if (PadOwnersForKey(@"LEFT").allObjects.count) x -= 1;
     if (PadOwnersForKey(@"RIGHT").allObjects.count) x += 1;
     if (PadOwnersForKey(@"UP").allObjects.count) y += 1;
     if (PadOwnersForKey(@"DOWN").allObjects.count) y -= 1;
     if (x && y) { x *= 0.70710678f; y *= 0.70710678f; }
-    PadVCSetPosition(gDpadVC, CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f), GCInputDirectionPad);
+    PadVCSetPosition(gVC, CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f), GCInputDirectionPad);
 }
 
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
@@ -158,8 +157,8 @@ static void PadResendInputs(void) {
             PadVCSetPosition(gVC, gStickPositions[@"RS"].CGPointValue, GCInputRightThumbstick);
         else
             PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputRightThumbstick);
+        PadUpdateDpad();
     }
-    PadUpdateDpad();
 }
 
 static void PadForceReleaseAll(void) {
@@ -175,8 +174,8 @@ static void PadForceReleaseAll(void) {
             if (element) PadVCSetButton(gVC, 0, element);
         }
     }
-    if (gDpadVC && gDpadVCConnected && gDpadVC.controller)
-        PadVCSetPosition(gDpadVC, CGPointMake(0.5, 0.5), GCInputDirectionPad);
+    if (gVC && gVCConnected && gVC.controller)
+        PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputDirectionPad);
 }
 
 static NSArray<NSString *> *AllKeys(void) {
@@ -385,39 +384,36 @@ static GCVirtualController *CreateVirtualController(NSSet<NSString *> *elements,
 }
 
 static void SetupVC(void) {
-    if (!gVC && !gVCConnecting) {
-        GCVirtualController *candidate=CreateVirtualController(
-            [NSSet setWithObjects:GCInputLeftThumbstick,GCInputRightThumbstick,
-             GCInputButtonA,GCInputButtonB,GCInputButtonX,GCInputButtonY,
-             GCInputLeftShoulder,GCInputRightShoulder,GCInputLeftTrigger,GCInputRightTrigger,nil],@"Main controller");
-        if (candidate) {
-            gVC=candidate; gVCConnecting=YES;
-            [candidate connectWithReplyHandler:^(NSError *err) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    gVCConnecting=NO;
-                    if (gVC != candidate) return;
-                    gVCConnected=(err==nil && candidate.controller!=nil);
-                    if (!gVCConnected) { NSLog(@"[Pad] Main connect failed: %@",err); [candidate disconnect]; gVC=nil; }
-                    else { NSLog(@"[Pad] Main connected; controllers=%lu",(unsigned long)GCController.controllers.count); PadResendInputs(); }
-                });
-            }];
-        }
-    }
-    if (!gDpadVC && !gDpadVCConnecting) {
-        GCVirtualController *candidate=CreateVirtualController([NSSet setWithObject:GCInputDirectionPad],@"D-pad controller");
-        if (candidate) {
-            gDpadVC=candidate; gDpadVCConnecting=YES;
-            [candidate connectWithReplyHandler:^(NSError *err) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    gDpadVCConnecting=NO;
-                    if (gDpadVC != candidate) return;
-                    gDpadVCConnected=(err==nil && candidate.controller!=nil);
-                    if (!gDpadVCConnected) { NSLog(@"[Pad] D-pad connect failed: %@",err); [candidate disconnect]; gDpadVC=nil; }
-                    else { NSLog(@"[Pad] D-pad connected; controllers=%lu",(unsigned long)GCController.controllers.count); PadUpdateDpad(); }
-                });
-            }];
-        }
-    }
+    if (gVC || gVCConnecting) return;
+
+    // Keep every input on ONE GCController. Some games (and compatibility
+    // layers) select only one controller and silently ignore a second one.
+    GCVirtualController *candidate=CreateVirtualController(
+        [NSSet setWithObjects:GCInputLeftThumbstick, GCInputRightThumbstick,
+         GCInputDirectionPad,
+         GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
+         GCInputLeftShoulder, GCInputRightShoulder,
+         GCInputLeftTrigger, GCInputRightTrigger, nil], @"Unified controller");
+    if (!candidate) return;
+
+    gVC=candidate;
+    gVCConnecting=YES;
+    [candidate connectWithReplyHandler:^(NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gVCConnecting=NO;
+            if (gVC != candidate) return;
+            gVCConnected=(err==nil && candidate.controller!=nil);
+            if (!gVCConnected) {
+                NSLog(@"[Pad] Controller connect failed: %@", err);
+                [candidate disconnect];
+                gVC=nil;
+            } else {
+                NSLog(@"[Pad] Unified controller connected; controllers=%lu",
+                      (unsigned long)GCController.controllers.count);
+                PadResendInputs();
+            }
+        });
+    }];
 }
 
 #pragma mark - Overlay
@@ -466,7 +462,6 @@ __attribute__((constructor)) static void PadInit(void) {
             [nc addObserverForName:GCControllerDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
                 GCController *gone=n.object;
                 if (gVC && gone==gVC.controller) { gVCConnected=NO; gVC=nil; gVCConnecting=NO; }
-                if (gDpadVC && gone==gDpadVC.controller) { gDpadVCConnected=NO; gDpadVC=nil; gDpadVCConnecting=NO; }
                 PadForceReleaseAll(); SetupVC();
             }];
         });
