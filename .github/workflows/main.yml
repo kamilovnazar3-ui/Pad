@@ -4,7 +4,48 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Write code
+        run: |
+          cat << 'EOF' > Tweak.m
+          #import <Foundation/Foundation.h>
+          #import <GameController/GameController.h>
+          #import <UIKit/UIKit.h>
+
+          static GCVirtualController *vc = nil;
+
+          static void startPad(void) {
+              if (@available(iOS 15.0, *)) {
+                  if (vc != nil) return;
+                  GCVirtualControllerConfiguration *cfg = [[GCVirtualControllerConfiguration alloc] init];
+                  cfg.elements = [NSSet setWithObjects:
+                      GCInputDirectionPad,
+                      GCInputRightThumbstick,
+                      GCInputButtonA,
+                      GCInputButtonB,
+                      GCInputButtonX,
+                      GCInputButtonY,
+                      GCInputLeftShoulder,
+                      GCInputRightShoulder,
+                      GCInputLeftTrigger,
+                      GCInputRightTrigger,
+                      nil];
+                  vc = [[GCVirtualController alloc] initWithConfiguration:cfg];
+                  [vc connectWithReplyHandler:^(NSError *err) {
+                      if (err) vc = nil;
+                  }];
+              }
+          }
+
+          __attribute__((constructor))
+          static void initPad(void) {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  startPad();
+              });
+              [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+                  startPad();
+              }];
+          }
+          EOF
       - name: Compile
         run: clang -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework Foundation -framework UIKit -weak_framework GameController Tweak.m -o VirtualPad.dylib
       - uses: actions/upload-artifact@v4
