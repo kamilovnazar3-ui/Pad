@@ -6,6 +6,11 @@
 #import <stdint.h>
 #import <stdbool.h>
 #import <string.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <mach/mach.h>
+#import <mach/mach_vm.h>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -97,214 +102,148 @@ static NSHashTable<PadItem *> *PadOwnersForKey(NSString *key) {
     return owners;
 }
 
-// The game's XInput bridge reads SDL logical gamepad buttons 11..14 for D-pad.
-// Route our overlay into the already-open Touch Controller's SDL virtual joystick.
-typedef int32_t SDLJoystickID;
-typedef void *SDLGamepadRef;
-typedef void *SDLJoystickRef;
-typedef SDLJoystickID *(*SDLGetGamepadsFn)(int *);
-typedef SDLGamepadRef (*SDLGetGamepadFromIDFn)(SDLJoystickID);
-typedef SDLJoystickRef (*SDLGetGamepadJoystickFn)(SDLGamepadRef);
-typedef char *(*SDLGetGamepadMappingFn)(SDLGamepadRef);
-typedef const char *(*SDLGetGamepadNameFn)(SDLGamepadRef);
-typedef bool (*SDLIsJoystickVirtualFn)(SDLJoystickID);
-typedef int (*SDLGetNumJoystickButtonsFn)(SDLJoystickRef);
-typedef int (*SDLGetNumJoystickHatsFn)(SDLJoystickRef);
-typedef bool (*SDLSetJoystickVirtualButtonFn)(SDLJoystickRef, int, bool);
-typedef bool (*SDLSetJoystickVirtualHatFn)(SDLJoystickRef, int, uint8_t);
-typedef void (*SDLUpdateJoysticksFn)(void);
-typedef void (*SDLFreeFn)(void *);
+// The XInput bridge in librecomp_xinput reads SDL logical buttons 11..14
+// for the D-pad. The Touch Controller is NOT an SDL virtual joystick, so we
+// do not write into it. Instead, patch only librecomp_xinput's imported
+// SDL_GetGamepadButton pointer and OR our overlay state into those four reads.
+// SDL_GamepadButton: DPAD_UP=11, DOWN=12, LEFT=13, RIGHT=14.
+typedef bool (*PadSDLGetGamepadButtonFn)(void *gamepad, int button);
+static PadSDLGetGamepadButtonFn gOriginalSDLGetGamepadButton;
+static volatile int32_t gDpadMask;
+static volatile int32_t gDpadHookInstalled;
+static volatile int32_t gDpadHookLogOnce;
+static volatile int32_t gDpadHookCallbackRegistered;
 
-typedef struct {
-    int type; // 0=unmapped, 1=button, 2=hat
-    int index;
-    uint8_t mask;
-} PadSDLBinding;
-
-static void *gSDLHandle;
-static SDLGetGamepadsFn gSDLGetGamepads;
-static SDLGetGamepadFromIDFn gSDLGetGamepadFromID;
-static SDLGetGamepadJoystickFn gSDLGetGamepadJoystick;
-static SDLGetGamepadMappingFn gSDLGetGamepadMapping;
-static SDLGetGamepadNameFn gSDLGetGamepadName;
-static SDLIsJoystickVirtualFn gSDLIsJoystickVirtual;
-static SDLGetNumJoystickButtonsFn gSDLGetNumJoystickButtons;
-static SDLGetNumJoystickHatsFn gSDLGetNumJoystickHats;
-static SDLSetJoystickVirtualButtonFn gSDLSetJoystickVirtualButton;
-static SDLSetJoystickVirtualHatFn gSDLSetJoystickVirtualHat;
-static SDLUpdateJoysticksFn gSDLUpdateJoysticks;
-static SDLFreeFn gSDLFree;
-static SDLJoystickRef gDpadSDLJoystick;
-static PadSDLBinding gDpadSDLBindings[4]; // UP, DOWN, LEFT, RIGHT
-static BOOL gDpadSDLReady;
-static BOOL gDpadSDLUnavailable;
-static BOOL gDpadSDLResolveLogged;
-static BOOL gDpadSDLDeviceLogged;
-static BOOL gDpadSDLApplyErrorLogged;
-
-static void *PadSDLFindSymbol(const char *name) {
-    void *symbol = dlsym(RTLD_DEFAULT, name);
-    if (symbol) return symbol;
-    if (!gSDLHandle) {
-        NSString *path = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libSDL3.0.dylib"];
-        gSDLHandle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
-    }
-    return gSDLHandle ? dlsym(gSDLHandle, name) : NULL;
+static bool PadHookSDLGetGamepadButton(void *gamepad, int button) {
+    PadSDLGetGamepadButtonFn original = gOriginalSDLGetGamepadButton;
+    bool realValue = original ? original(gamepad, button) : false;
+    if (button < 11 || button > 14) return realValue;
+    int32_t mask = __atomic_load_n(&gDpadMask, __ATOMIC_RELAXED);
+    int32_t bit = 1 << (button - 11);
+    return realValue || ((mask & bit) != 0);
 }
 
-static BOOL PadResolveSDL(void) {
-    if (!gSDLGetGamepads) gSDLGetGamepads = (SDLGetGamepadsFn)PadSDLFindSymbol("SDL_GetGamepads");
-    if (!gSDLGetGamepadFromID) gSDLGetGamepadFromID = (SDLGetGamepadFromIDFn)PadSDLFindSymbol("SDL_GetGamepadFromID");
-    if (!gSDLGetGamepadJoystick) gSDLGetGamepadJoystick = (SDLGetGamepadJoystickFn)PadSDLFindSymbol("SDL_GetGamepadJoystick");
-    if (!gSDLGetGamepadMapping) gSDLGetGamepadMapping = (SDLGetGamepadMappingFn)PadSDLFindSymbol("SDL_GetGamepadMapping");
-    if (!gSDLGetGamepadName) gSDLGetGamepadName = (SDLGetGamepadNameFn)PadSDLFindSymbol("SDL_GetGamepadName");
-    if (!gSDLIsJoystickVirtual) gSDLIsJoystickVirtual = (SDLIsJoystickVirtualFn)PadSDLFindSymbol("SDL_IsJoystickVirtual");
-    if (!gSDLGetNumJoystickButtons) gSDLGetNumJoystickButtons = (SDLGetNumJoystickButtonsFn)PadSDLFindSymbol("SDL_GetNumJoystickButtons");
-    if (!gSDLGetNumJoystickHats) gSDLGetNumJoystickHats = (SDLGetNumJoystickHatsFn)PadSDLFindSymbol("SDL_GetNumJoystickHats");
-    if (!gSDLSetJoystickVirtualButton) gSDLSetJoystickVirtualButton = (SDLSetJoystickVirtualButtonFn)PadSDLFindSymbol("SDL_SetJoystickVirtualButton");
-    if (!gSDLSetJoystickVirtualHat) gSDLSetJoystickVirtualHat = (SDLSetJoystickVirtualHatFn)PadSDLFindSymbol("SDL_SetJoystickVirtualHat");
-    if (!gSDLUpdateJoysticks) gSDLUpdateJoysticks = (SDLUpdateJoysticksFn)PadSDLFindSymbol("SDL_UpdateJoysticks");
-    if (!gSDLFree) gSDLFree = (SDLFreeFn)PadSDLFindSymbol("SDL_free");
+static BOOL PadPatchImportSection(const struct mach_header_64 *mh, intptr_t slide,
+                                  const struct segment_command_64 *seg,
+                                  const struct section_64 *sect,
+                                  const struct symtab_command *symtab,
+                                  const struct dysymtab_command *dysymtab,
+                                  uintptr_t linkeditBase) {
+    uint32_t type = sect->flags & SECTION_TYPE;
+    if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS &&
+        type != S_LAZY_DYLIB_SYMBOL_POINTERS && strcmp(sect->sectname, "__got") != 0) return NO;
+    if (!symtab || !dysymtab || !dysymtab->nindirectsyms) return NO;
 
-    BOOL ok = gSDLGetGamepads && gSDLGetGamepadFromID && gSDLGetGamepadJoystick &&
-              gSDLGetGamepadMapping && gSDLGetGamepadName && gSDLIsJoystickVirtual &&
-              gSDLSetJoystickVirtualButton && gSDLSetJoystickVirtualHat && gSDLFree;
-    if (!ok && !gDpadSDLResolveLogged) {
-        NSLog(@"[Pad-SDL] required SDL3 symbols unavailable; waiting");
-        gDpadSDLResolveLogged = YES;
+    uint32_t *indirect = (uint32_t *)(linkeditBase + dysymtab->indirectsymoff);
+    struct nlist_64 *symbols = (struct nlist_64 *)(linkeditBase + symtab->symoff);
+    const char *strings = (const char *)(linkeditBase + symtab->stroff);
+    uintptr_t *slots = (uintptr_t *)(slide + sect->addr);
+    uint32_t count = (uint32_t)(sect->size / sizeof(uintptr_t));
+    BOOL patched = NO;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t symIndex = indirect[sect->reserved1 + i];
+        if (symIndex == INDIRECT_SYMBOL_LOCAL || symIndex == INDIRECT_SYMBOL_ABS ||
+            (symIndex & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) != 0 ||
+            symIndex >= symtab->nsyms) continue;
+        uint32_t strIndex = symbols[symIndex].n_un.n_strx;
+        if (!strIndex || strIndex >= symtab->strsize) continue;
+        const char *symbolName = strings + strIndex;
+        if (strcmp(symbolName, "_SDL_GetGamepadButton") != 0) continue;
+
+        uintptr_t *slot = &slots[i];
+        if (*slot == (uintptr_t)&PadHookSDLGetGamepadButton) {
+            __atomic_store_n(&gDpadHookInstalled, 1, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (!gOriginalSDLGetGamepadButton) {
+            gOriginalSDLGetGamepadButton = (PadSDLGetGamepadButtonFn)(*slot);
+        }
+        if (!gOriginalSDLGetGamepadButton) continue;
+
+        vm_size_t pageSize = (vm_size_t)vm_page_size;
+        mach_vm_address_t page = ((mach_vm_address_t)slot) & ~((mach_vm_address_t)pageSize - 1);
+        kern_return_t kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
+                                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            NSLog(@"[Pad-HOOK] vm_protect failed: %d", kr);
+            continue;
+        }
+        *slot = (uintptr_t)&PadHookSDLGetGamepadButton;
+        __sync_synchronize();
+        mach_vm_protect(mach_task_self(), page, pageSize, false, VM_PROT_READ);
+        __atomic_store_n(&gDpadHookInstalled, 1, __ATOMIC_RELEASE);
+        patched = YES;
+        NSLog(@"[Pad-HOOK] patched SDL_GetGamepadButton import in XInput bridge");
     }
-    if (ok) gDpadSDLResolveLogged = NO;
-    return ok;
+    return patched;
 }
 
-static PadSDLBinding PadParseSDLBinding(NSString *mapping, NSString *name) {
-    PadSDLBinding result = {0, 0, 0};
-    NSString *prefix = [name stringByAppendingString:@":"];
-    for (NSString *part in [mapping componentsSeparatedByString:@","]) {
-        if (![part hasPrefix:prefix]) continue;
-        NSString *value = [part substringFromIndex:prefix.length];
-        if ([value hasPrefix:@"b"]) {
-            result.type = 1;
-            result.index = [[value substringFromIndex:1] intValue];
-            return result;
+static void PadInspectImage(const struct mach_header *header, intptr_t slide) {
+    if (!header || header->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
+    const struct load_command *cmd = (const struct load_command *)((const uint8_t *)mh + sizeof(*mh));
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    const struct segment_command_64 *segments[128];
+    uint32_t segmentCount = 0;
+
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (cmd->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)cmd;
+        else if (cmd->cmd == LC_DYSYMTAB) dysymtab = (const struct dysymtab_command *)cmd;
+        else if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+            if (segmentCount < 128) segments[segmentCount++] = seg;
         }
-        if ([value hasPrefix:@"h"]) {
-            NSArray *bits = [[value substringFromIndex:1] componentsSeparatedByString:@"."];
-            if (bits.count == 2) {
-                result.type = 2;
-                result.index = [bits[0] intValue];
-                result.mask = (uint8_t)[bits[1] intValue];
-                return result;
-            }
+        cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+    if (!symtab || !dysymtab || !linkedit) return;
+    uintptr_t linkeditBase = (uintptr_t)(slide + linkedit->vmaddr - linkedit->fileoff);
+
+    for (uint32_t s = 0; s < segmentCount; s++) {
+        const struct segment_command_64 *seg = segments[s];
+        if (strcmp(seg->segname, "__DATA_CONST") != 0 && strcmp(seg->segname, "__DATA") != 0) continue;
+        const struct section_64 *sect = (const struct section_64 *)((const uint8_t *)seg + sizeof(*seg));
+        for (uint32_t j = 0; j < seg->nsects; j++) {
+            // Restrict patching to the XInput bridge's import table.
+            if (strcmp(seg->segname, "__DATA_CONST") == 0 || strcmp(seg->segname, "__DATA") == 0)
+                PadPatchImportSection(mh, slide, seg, &sect[j], symtab, dysymtab, linkeditBase);
         }
     }
-    return result;
 }
 
-static BOOL PadEnsureSDLJoystick(void) {
-    if (gDpadSDLReady) return YES;
-    if (gDpadSDLUnavailable || !PadResolveSDL()) return NO;
-
-    int count = 0;
-    SDLJoystickID *ids = gSDLGetGamepads(&count);
-    if (!ids || count <= 0) {
-        if (ids) gSDLFree(ids);
-        return NO; // SDL/XInput has not opened the gamepad yet; retry next tick.
-    }
-
-    SDLGamepadRef gamepad = NULL;
-    SDLJoystickID chosenID = 0;
-    for (int i = 0; i < count; i++) {
-        SDLGamepadRef candidate = gSDLGetGamepadFromID(ids[i]);
-        if (!candidate) continue;
-        const char *name = gSDLGetGamepadName(candidate);
-        // XInput pad 0 is the first enumerated gamepad in this app.
-        if (!gamepad || (name && strstr(name, "Touch Controller"))) {
-            gamepad = candidate;
-            chosenID = ids[i];
-            if (name && strstr(name, "Touch Controller")) break;
+static void PadImageAdded(const struct mach_header *header, intptr_t slide) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        if (_dyld_get_image_header(i) != header) continue;
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "librecomp_xinput.dylib")) {
+            PadInspectImage(header, slide);
         }
+        return;
     }
-    gSDLFree(ids);
-    if (!gamepad) return NO;
+}
 
-    const char *rawName = gSDLGetGamepadName(gamepad);
-    SDLJoystickRef joystick = gSDLGetGamepadJoystick(gamepad);
-    if (!joystick) return NO;
-
-    if (!gSDLIsJoystickVirtual(chosenID)) {
-        NSLog(@"[Pad-SDL] %@ is not an SDL virtual joystick; refusing unsafe virtual-button writes",
-              rawName ? [NSString stringWithUTF8String:rawName] : @"gamepad");
-        gDpadSDLUnavailable = YES;
-        return NO;
+static void PadInstallSDLButtonHook(void) {
+    if (__atomic_load_n(&gDpadHookInstalled, __ATOMIC_ACQUIRE)) return;
+    // Registering this callback also visits images already loaded by dyld.
+    if (!__atomic_exchange_n(&gDpadHookCallbackRegistered, 1, __ATOMIC_ACQ_REL))
+        _dyld_register_func_for_add_image(PadImageAdded);
+    if (!__atomic_load_n(&gDpadHookLogOnce, __ATOMIC_RELAXED)) {
+        NSLog(@"[Pad-HOOK] waiting for librecomp_xinput SDL_GetGamepadButton import");
+        __atomic_store_n(&gDpadHookLogOnce, 1, __ATOMIC_RELAXED);
     }
-
-    char *rawMapping = gSDLGetGamepadMapping(gamepad);
-    if (!rawMapping) {
-        NSLog(@"[Pad-SDL] gamepad mapping unavailable; refusing guessed button indexes");
-        gDpadSDLUnavailable = YES;
-        return NO;
-    }
-    NSString *mapping = [NSString stringWithUTF8String:rawMapping] ?: @"";
-    gSDLFree(rawMapping);
-
-    gDpadSDLBindings[0] = PadParseSDLBinding(mapping, @"dpup");
-    gDpadSDLBindings[1] = PadParseSDLBinding(mapping, @"dpdown");
-    gDpadSDLBindings[2] = PadParseSDLBinding(mapping, @"dpleft");
-    gDpadSDLBindings[3] = PadParseSDLBinding(mapping, @"dpright");
-
-    BOOL any = NO;
-    for (int i = 0; i < 4; i++) if (gDpadSDLBindings[i].type) any = YES;
-    if (!any) {
-        NSLog(@"[Pad-SDL] no D-pad bindings in Touch Controller mapping: %@", mapping);
-        gDpadSDLUnavailable = YES;
-        return NO;
-    }
-
-    gDpadSDLJoystick = joystick; // owned by the already-open SDL_Gamepad; do not close it.
-    gDpadSDLReady = YES;
-    if (!gDpadSDLDeviceLogged) {
-        int buttons = gSDLGetNumJoystickButtons ? gSDLGetNumJoystickButtons(joystick) : -1;
-        int hats = gSDLGetNumJoystickHats ? gSDLGetNumJoystickHats(joystick) : -1;
-        NSLog(@"[Pad-SDL] using %@ virtual joystick; buttons=%d hats=%d mapping=%@",
-              rawName ? [NSString stringWithUTF8String:rawName] : @"Touch Controller",
-              buttons, hats, mapping);
-        gDpadSDLDeviceLogged = YES;
-    }
-    return YES;
 }
 
 static void PadUpdateDpad(void) {
-    if (!PadEnsureSDLJoystick()) return;
-
-    BOOL active[4] = {
-        PadOwnersForKey(@"UP").allObjects.count > 0,
-        PadOwnersForKey(@"DOWN").allObjects.count > 0,
-        PadOwnersForKey(@"LEFT").allObjects.count > 0,
-        PadOwnersForKey(@"RIGHT").allObjects.count > 0
-    };
-    uint8_t hatValues[4] = {0, 0, 0, 0};
-    BOOL hatUsed[4] = {NO, NO, NO, NO};
-
-    for (int i = 0; i < 4; i++) {
-        PadSDLBinding b = gDpadSDLBindings[i];
-        if (b.type == 1) {
-            if (!gSDLSetJoystickVirtualButton(gDpadSDLJoystick, b.index, active[i]) && !gDpadSDLApplyErrorLogged) {
-                NSLog(@"[Pad-SDL] SDL_SetJoystickVirtualButton failed for direction %d button %d", i, b.index);
-                gDpadSDLApplyErrorLogged = YES;
-            }
-        } else if (b.type == 2 && b.index >= 0 && b.index < 4) {
-            hatUsed[b.index] = YES;
-            if (active[i]) hatValues[b.index] |= b.mask;
-        }
-    }
-    for (int h = 0; h < 4; h++) {
-        if (hatUsed[h] && !gSDLSetJoystickVirtualHat(gDpadSDLJoystick, h, hatValues[h]) && !gDpadSDLApplyErrorLogged) {
-            NSLog(@"[Pad-SDL] SDL_SetJoystickVirtualHat failed for hat %d", h);
-            gDpadSDLApplyErrorLogged = YES;
-        }
-    }
-    if (gSDLUpdateJoysticks) gSDLUpdateJoysticks();
+    int32_t mask = 0;
+    if (PadOwnersForKey(@"UP").allObjects.count) mask |= 1 << 0;
+    if (PadOwnersForKey(@"DOWN").allObjects.count) mask |= 1 << 1;
+    if (PadOwnersForKey(@"LEFT").allObjects.count) mask |= 1 << 2;
+    if (PadOwnersForKey(@"RIGHT").allObjects.count) mask |= 1 << 3;
+    __atomic_store_n(&gDpadMask, mask, __ATOMIC_RELEASE);
 }
 
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
@@ -684,8 +623,8 @@ static void ConnectMainVirtualController(void) {
 
 static void SetupVC(void) {
     ConnectMainVirtualController();
-    BOOL wasReady = gDpadSDLReady;
-    if (PadEnsureSDLJoystick() && !wasReady) PadUpdateDpad();
+    PadInstallSDLButtonHook();
+    PadUpdateDpad();
 }
 
 #pragma mark - Overlay
@@ -736,8 +675,6 @@ __attribute__((constructor)) static void PadInit(void) {
                 if (gVC && gone==gVC.controller) {
                     gVCConnected=NO; gVC=nil; gVCConnecting=NO;
                 }
-                gDpadSDLReady=NO; gDpadSDLJoystick=NULL; gDpadSDLUnavailable=NO;
-                gDpadSDLDeviceLogged=NO; gDpadSDLApplyErrorLogged=NO;
                 PadForceReleaseAll(); SetupVC();
             }];
         });
