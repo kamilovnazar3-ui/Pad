@@ -2,50 +2,37 @@
 #import <GameController/GameController.h>
 #import <UIKit/UIKit.h>
 
-static GCVirtualController *virtualController = nil;
+static GCVirtualController *vc = nil;
 
-static void setupVirtualController(void) {
+static void startPad(void) {
     if (@available(iOS 15.0, *)) {
-        if (virtualController != nil) {
-            return;
-        }
-        
-        GCVirtualControllerConfiguration *config = [[GCVirtualControllerConfiguration alloc] init];
-        config.elements = [NSSet setWithObjects:
-                           GCInputDirectionPad,
-                           GCInputRightThumbstick,
-                           GCInputButtonA,
-                           GCInputButtonB,
-                           GCInputButtonX,
-                           GCInputButtonY,
-                           GCInputLeftShoulder,
-                           GCInputRightShoulder,
-                           GCInputLeftTrigger,
-                           GCInputRightTrigger,
-                           nil];
-        
-        virtualController = [[GCVirtualController alloc] initWithConfiguration:config];
-        [virtualController connectWithReplyHandler:^(NSError * _Nullable error) {
-            if (error) {
-                NSLog(@"[VirtualPad] Ошибка подключения: %@", error.localizedDescription);
-                virtualController = nil;
-            } else {
-                NSLog(@"[VirtualPad] Геймпад успешно подключен");
-            }
+        if (vc != nil) return;
+        GCVirtualControllerConfiguration *cfg = [[GCVirtualControllerConfiguration alloc] init];
+        cfg.elements = [NSSet setWithObjects:
+            GCInputDirectionPad,
+            GCInputRightThumbstick,
+            GCInputButtonA,
+            GCInputButtonB,
+            GCInputButtonX,
+            GCInputButtonY,
+            GCInputLeftShoulder,
+            GCInputRightShoulder,
+            GCInputLeftTrigger,
+            GCInputRightTrigger,
+            nil];
+        vc = [[GCVirtualController alloc] initWithConfiguration:cfg];
+        [vc connectWithReplyHandler:^(NSError *err) {
+            if (err) vc = nil;
         }];
     }
 }
 
 __attribute__((constructor))
-static void initVirtualPad(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        setupVirtualController();
+static void initPad(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        startPad();
     });
-    
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification * _Nonnull note) {
-        setupVirtualController();
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        startPad();
     }];
 }
