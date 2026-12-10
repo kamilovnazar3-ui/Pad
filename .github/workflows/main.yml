@@ -21,10 +21,8 @@ jobs:
             -dynamiclib \
             -framework Foundation \
             -framework UIKit \
-            -framework GameController \
+            -weak_framework GameController \
             Tweak.m -o VirtualPad.dylib
-          
-          ldid -S VirtualPad.dylib || codesign -f -s - VirtualPad.dylib
 
       - name: Upload VirtualPad.dylib
         uses: actions/upload-artifact@v4
