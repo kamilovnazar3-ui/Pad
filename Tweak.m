@@ -10,7 +10,6 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -162,16 +161,16 @@ static BOOL PadPatchImportSection(const struct mach_header_64 *mh, intptr_t slid
         if (!gOriginalSDLGetGamepadButton) continue;
 
         vm_size_t pageSize = (vm_size_t)vm_page_size;
-        mach_vm_address_t page = ((mach_vm_address_t)slot) & ~((mach_vm_address_t)pageSize - 1);
-        kern_return_t kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
-                                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        vm_address_t page = ((vm_address_t)slot) & ~((vm_address_t)pageSize - 1);
+        kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, FALSE,
+                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
         if (kr != KERN_SUCCESS) {
             NSLog(@"[Pad-HOOK] vm_protect failed: %d", kr);
             continue;
         }
         *slot = (uintptr_t)&PadHookSDLGetGamepadButton;
         __sync_synchronize();
-        mach_vm_protect(mach_task_self(), page, pageSize, false, VM_PROT_READ);
+        vm_protect(mach_task_self(), page, pageSize, FALSE, VM_PROT_READ);
         __atomic_store_n(&gDpadHookInstalled, 1, __ATOMIC_RELEASE);
         patched = YES;
         NSLog(@"[Pad-HOOK] patched SDL_GetGamepadButton import in XInput bridge");
