@@ -19,12 +19,13 @@ static NSString *const kLayoutKey = @"PadLayoutV2";
 @end
 
 
-@interface PadItem : UIView
+@interface PadItem : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic) CGFloat fx, fy, diameter, opac;
 @property (nonatomic, strong) UITouch *activeTouch;
 @property (nonatomic) BOOL inputActive;
 @property (nonatomic, strong) UIView *knob;
+@property (nonatomic, strong) UIPanGestureRecognizer *stickPan;
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic) CGPoint grab;
 - (instancetype)initWithKey:(NSString *)k fx:(CGFloat)fx fy:(CGFloat)fy size:(CGFloat)s alpha:(CGFloat)a;
@@ -33,7 +34,8 @@ static NSString *const kLayoutKey = @"PadLayoutV2";
 - (void)releaseInput;
 - (void)setSel:(BOOL)s;
 - (void)setPressedUI:(BOOL)p;
-- (void)updateStick:(UITouch *)t;
+- (void)updateStickAtPoint:(CGPoint)p;
+- (void)handleStickPan:(UIPanGestureRecognizer *)pan;
 - (UITouch *)myTouch:(NSSet<UITouch *> *)touches;
 - (void)validateTouch;
 @end
@@ -205,6 +207,17 @@ static NSString *PadLabel(NSString *k) {
         _knob = [UIView new]; _knob.userInteractionEnabled = NO;
         _knob.backgroundColor = [UIColor colorWithWhite:1 alpha:0.5];
         [self addSubview:_knob];
+
+        // Use a pan recognizer for analog sticks. UIKit reliably reports
+        // ended/cancelled states even when the finger leaves the stick bounds.
+        _stickPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleStickPan:)];
+        _stickPan.delegate = self;
+        _stickPan.minimumNumberOfTouches = 1;
+        _stickPan.maximumNumberOfTouches = 1;
+        _stickPan.cancelsTouchesInView = NO;
+        _stickPan.delaysTouchesBegan = NO;
+        _stickPan.delaysTouchesEnded = NO;
+        [self addGestureRecognizer:_stickPan];
     } else {
         _label = [UILabel new]; _label.userInteractionEnabled = NO;
         _label.textAlignment = NSTextAlignmentCenter; _label.textColor = UIColor.whiteColor;
@@ -240,15 +253,36 @@ static NSString *PadLabel(NSString *k) {
     UITouchPhase phase = _activeTouch.phase;
     if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) [self releaseInput];
 }
-- (void)updateStick:(UITouch *)t {
+- (void)updateStickAtPoint:(CGPoint)p {
     CGFloat r = self.bounds.size.width / 2;
-    CGPoint p = [t locationInView:self];
     CGFloat dx = p.x-r, dy = p.y-r, len = hypot(dx,dy);
     if (len > r && len > 0) { dx *= r/len; dy *= r/len; }
     _knob.center = CGPointMake(r+dx, r+dy);
     float x = dx/r, y = -dy/r;
     if (hypotf(x,y) < 0.06f) x = y = 0;
     PadSetStickForOwner(self, [_key isEqualToString:@"LS"], x, y);
+}
+- (void)handleStickPan:(UIPanGestureRecognizer *)pan {
+    if (gEdit) return;
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan:
+        case UIGestureRecognizerStateChanged:
+            _inputActive = YES;
+            [self updateStickAtPoint:[pan locationInView:self]];
+            break;
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [self releaseInput];
+            break;
+        default:
+            break;
+    }
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    // Allow left and right sticks to be operated at the same time.
+    return YES;
 }
 - (UITouch *)myTouch:(NSSet<UITouch *> *)touches {
     return (_activeTouch && [touches containsObject:_activeTouch]) ? _activeTouch : nil;
@@ -258,12 +292,12 @@ static NSString *PadLabel(NSString *k) {
     UITouch *t = nil;
     for (UITouch *x in touches) if (x.view == self) { t = x; break; }
     if (!t) return;
+    if ([self isStick] && !gEdit) return;
     _activeTouch = t;
     if (gEdit) {
         gSel = self; CGPoint p = [t locationInView:self.superview];
         _grab = CGPointMake(p.x-self.center.x, p.y-self.center.y); [gRoot refreshSelection];
-    } else if ([self isStick]) { _inputActive = YES; [self updateStick:t]; }
-    else { _inputActive = YES; [self setPressedUI:YES]; PadSetButtonForOwner(self, _key, YES); }
+    } else { _inputActive = YES; [self setPressedUI:YES]; PadSetButtonForOwner(self, _key, YES); }
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     UITouch *t = [self myTouch:touches]; if (!t) return;
@@ -272,14 +306,16 @@ static NSString *PadLabel(NSString *k) {
         CGFloat w = MAX(1, sv.bounds.size.width), h = MAX(1, sv.bounds.size.height);
         CGFloat cx = MAX(0, MIN(w, p.x-_grab.x)), cy = MAX(0, MIN(h, p.y-_grab.y));
         self.center = CGPointMake(cx,cy); _fx = cx/w; _fy = cy/h;
-    } else if ([self isStick]) [self updateStick:t];
+    }
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if ([self isStick] && !gEdit) return;
     if (![self myTouch:touches]) return;
     if (gEdit) { _activeTouch = nil; return; }
     [self releaseInput];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if ([self isStick] && !gEdit) return;
     if (![self myTouch:touches]) return;
     if (gEdit) _activeTouch = nil; else [self releaseInput];
 }
@@ -330,7 +366,14 @@ static NSString *PadLabel(NSString *k) {
     [self btnAt:CGRectMake(151,258,125,36) title:@"Закрыть" action:@selector(togglePanel)];
 }
 - (void)togglePanel { gPanel.hidden=!gPanel.hidden; [self bringSubviewToFront:gPanel]; }
-- (void)editToggled:(UISwitch *)s { gEdit=s.on; for (PadItem *it in _items) [it releaseInput]; [self refreshSelection]; }
+- (void)editToggled:(UISwitch *)s {
+    gEdit=s.on;
+    for (PadItem *it in _items) {
+        [it releaseInput];
+        if (it.stickPan) it.stickPan.enabled = !gEdit;
+    }
+    [self refreshSelection];
+}
 - (void)refreshSelection { for (PadItem *it in _items) [it setSel:(gEdit && it==gSel)]; if (gSel) { _sizeSl.value=gSel.diameter; _alphaSl.value=gSel.opac; } }
 - (void)sizeChanged { if (!gSel) return; gSel.diameter=_sizeSl.value; [gSel applyStyle]; }
 - (void)alphaChanged { if (!gSel) return; gSel.opac=_alphaSl.value; [gSel applyStyle]; }
