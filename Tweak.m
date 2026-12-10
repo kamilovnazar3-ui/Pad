@@ -510,19 +510,29 @@ static void ConnectDpadVirtualController(void) {
                 [candidate disconnect];
                 gDpadVC=nil;
             } else {
-                NSLog(@"[Pad] D-pad controller connected; controllers=%lu playerIndex=%ld main=%ld",
+                NSLog(@"[Pad] D-pad controller connected; controllers=%lu playerIndex=%ld",
                       (unsigned long)GCController.controllers.count,
-                      (long)candidate.controller.playerIndex,
-                      (long)(gVC.controller ? gVC.controller.playerIndex : -1));
+                      (long)candidate.controller.playerIndex);
                 PadUpdateDpad();
             }
+            // Connect the main controller only after the D-pad controller.
+            // This makes the stick/button controller the most recently connected one.
+            ConnectMainVirtualController();
         });
     }];
 }
 
 static void SetupVC(void) {
-    ConnectMainVirtualController();
-    ConnectDpadVirtualController();
+    // Apple does not allow GCInputDirectionPad and GCInputLeftThumbstick
+    // in the same GCVirtualController configuration. Connect D-pad first,
+    // then the main stick/button controller, in a serialized order.
+    if (!gDpadVC && !gDpadVCConnecting) {
+        ConnectDpadVirtualController();
+        return;
+    }
+    if (gDpadVCConnected && !gVC && !gVCConnecting) {
+        ConnectMainVirtualController();
+    }
 }
 
 #pragma mark - Overlay
@@ -575,6 +585,12 @@ __attribute__((constructor)) static void PadInit(void) {
                 }
                 if (gDpadVC && gone==gDpadVC.controller) {
                     gDpadVCConnected=NO; gDpadVC=nil; gDpadVCConnecting=NO;
+                    // Rebuild both in order so the main controller connects last.
+                    if (gVC) {
+                        GCVirtualController *oldMain=gVC;
+                        gVC=nil; gVCConnected=NO; gVCConnecting=NO;
+                        [oldMain disconnect];
+                    }
                 }
                 PadForceReleaseAll(); SetupVC();
             }];
