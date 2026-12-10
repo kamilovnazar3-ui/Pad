@@ -4,18 +4,17 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Write code
+      - name: Build
         run: |
-          cat << 'EOF' > Tweak.m
-          #import <Foundation/Foundation.h>
+          python3 -c '
+          import zlib, base64
+          src = """#import <Foundation/Foundation.h>
           #import <GameController/GameController.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
           static uint32_t gButtons = 0;
-          static float gRightX = 0.0f, gRightY = 0.0f;
-          static float gLeftX = 0.0f, gLeftY = 0.0f;
-          static float gDpadX = 0.0f, gDpadY = 0.0f;
+          static float gRightX = 0.0f, gRightY = 0.0f, gLeftX = 0.0f, gLeftY = 0.0f, gDpadX = 0.0f, gDpadY = 0.0f;
 
           enum {
               BTN_A = 1 << 0, BTN_B = 1 << 1, BTN_X = 1 << 2, BTN_Y = 1 << 3,
@@ -103,9 +102,8 @@ jobs:
 
           @interface PadControlItem : UIView
           @property (nonatomic, copy) NSString *ctrlId;
-          @property (nonatomic, copy) NSString *displayName;
           @property (nonatomic, assign) uint32_t mask;
-          @property (nonatomic, assign) NSInteger stickType; // 0=btn, 1=lstick, 2=rstick, 3=dpad
+          @property (nonatomic, assign) NSInteger stickType;
           @property (nonatomic, assign) BOOL editMode;
           @property (nonatomic, strong) UILabel *titleLabel;
           @property (nonatomic, strong) UIView *knobView;
@@ -115,7 +113,7 @@ jobs:
           - (instancetype)initWithId:(NSString *)cid name:(NSString *)name frame:(CGRect)frame mask:(uint32_t)mask {
               self = [super initWithFrame:frame];
               if (self) {
-                  _ctrlId = cid; _displayName = name; _mask = mask;
+                  _ctrlId = cid; _mask = mask;
                   self.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.65];
                   self.layer.cornerRadius = MIN(frame.size.width, frame.size.height) / 2.0;
                   self.layer.borderWidth = 2.0;
@@ -172,3 +170,5 @@ jobs:
                       gRightX = dx; gRightY = -dy;
                       _knobView.center = CGPointMake(r + dx * (r * 0.6), r + dy * (r * 0.6));
                   } else if (_stickType == 3) {
+                      gButtons &= ~(BTN_UP|BTN_DOWN|BTN_LEFT|BTN_RIGHT);
+                      gDpadX = (fabsf(dx) > 0.35f) ? (dx > 0 ? 1.0f : -1.0f) : 0.0f;
