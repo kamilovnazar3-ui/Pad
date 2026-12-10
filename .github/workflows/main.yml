@@ -12,30 +12,19 @@ jobs:
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
-          // Состояние виртуального геймпада
           static uint32_t gButtons = 0;
           static float gRightX = 0.0f, gRightY = 0.0f;
+          static float gLeftX = 0.0f, gLeftY = 0.0f;
           static float gDpadX = 0.0f, gDpadY = 0.0f;
 
           enum {
               BTN_A = 1 << 0, BTN_B = 1 << 1, BTN_X = 1 << 2, BTN_Y = 1 << 3,
               BTN_L1 = 1 << 4, BTN_R1 = 1 << 5, BTN_L2 = 1 << 6, BTN_R2 = 1 << 7,
-              BTN_UP = 1 << 8, BTN_DOWN = 1 << 9, BTN_LEFT = 1 << 10, BTN_RIGHT = 1 << 11
+              BTN_UP = 1 << 8, BTN_DOWN = 1 << 9, BTN_LEFT = 1 << 10, BTN_RIGHT = 1 << 11,
+              BTN_MENU = 1 << 12, BTN_OPT = 1 << 13, BTN_L3 = 1 << 14, BTN_R3 = 1 << 15
           };
 
-          // --- Перехват (Swizzling) системного GCController для игры ---
-          static GCController *gFakeController = nil;
-
-          @interface VirtualGamepadProxy : NSObject
-          @end
-
-          @implementation VirtualGamepadProxy
-          - (id)valueForUndefinedKey:(NSString *)key { return nil; }
-          @end
-
-          // Подключаем невидимый GCVirtualController как "носитель", а его значения подменяем на наши UIKit-кнопки
           static GCVirtualController *gHostVC = nil;
-
           static BOOL (*orig_isPressed)(id, SEL);
           static float (*orig_value)(id, SEL);
 
@@ -54,6 +43,10 @@ jobs:
                   if (self == gp.dpad.down) return (gButtons & BTN_DOWN) != 0;
                   if (self == gp.dpad.left) return (gButtons & BTN_LEFT) != 0;
                   if (self == gp.dpad.right) return (gButtons & BTN_RIGHT) != 0;
+                  if (self == gp.buttonMenu) return (gButtons & BTN_MENU) != 0;
+                  if (self == gp.buttonOptions) return (gButtons & BTN_OPT) != 0;
+                  if (self == gp.leftThumbstickButton) return (gButtons & BTN_L3) != 0;
+                  if (self == gp.rightThumbstickButton) return (gButtons & BTN_R3) != 0;
               }
               return orig_isPressed ? orig_isPressed(self, _cmd) : NO;
           }
@@ -73,8 +66,14 @@ jobs:
                   if (self == gp.dpad.down) return (gButtons & BTN_DOWN) ? 1.0f : 0.0f;
                   if (self == gp.dpad.left) return (gButtons & BTN_LEFT) ? 1.0f : 0.0f;
                   if (self == gp.dpad.right) return (gButtons & BTN_RIGHT) ? 1.0f : 0.0f;
+                  if (self == gp.buttonMenu) return (gButtons & BTN_MENU) ? 1.0f : 0.0f;
+                  if (self == gp.buttonOptions) return (gButtons & BTN_OPT) ? 1.0f : 0.0f;
+                  if (self == gp.leftThumbstickButton) return (gButtons & BTN_L3) ? 1.0f : 0.0f;
+                  if (self == gp.rightThumbstickButton) return (gButtons & BTN_R3) ? 1.0f : 0.0f;
                   if (self == gp.dpad.xAxis) return gDpadX;
                   if (self == gp.dpad.yAxis) return gDpadY;
+                  if (self == gp.leftThumbstick.xAxis) return gLeftX;
+                  if (self == gp.leftThumbstick.yAxis) return gLeftY;
                   if (self == gp.rightThumbstick.xAxis) return gRightX;
                   if (self == gp.rightThumbstick.yAxis) return gRightY;
               }
@@ -84,20 +83,15 @@ jobs:
           static void installHooks(void) {
               static dispatch_once_t once;
               dispatch_once(&once, ^{
-                  Class btnCls = [GCControllerButtonInput class];
-                  Method mPress = class_getInstanceMethod(btnCls, @selector(isPressed));
+                  Method mPress = class_getInstanceMethod([GCControllerButtonInput class], @selector(isPressed));
                   if (mPress) orig_isPressed = (void *)method_setImplementation(mPress, (IMP)hook_isPressed);
-                  Method mVal = class_getInstanceMethod(btnCls, @selector(value));
+                  Method mVal = class_getInstanceMethod([GCControllerButtonInput class], @selector(value));
                   if (mVal) orig_value = (void *)method_setImplementation(mVal, (IMP)hook_value);
-
-                  Class axisCls = [GCControllerAxisInput class];
-                  Method mAxisVal = class_getInstanceMethod(axisCls, @selector(value));
-                  if (mAxisVal && !orig_value) orig_value = (void *)method_setImplementation(mAxisVal, (IMP)hook_value);
-                  else if (mAxisVal) method_setImplementation(mAxisVal, (IMP)hook_value);
+                  Method mAxisVal = class_getInstanceMethod([GCControllerAxisInput class], @selector(value));
+                  if (mAxisVal) method_setImplementation(mAxisVal, (IMP)hook_value);
               });
           }
 
-          // --- UIKit Интерфейс и Настройки ---
           @interface PadPassThroughView : UIView
           @end
           @implementation PadPassThroughView
@@ -109,39 +103,36 @@ jobs:
 
           @interface PadControlItem : UIView
           @property (nonatomic, copy) NSString *ctrlId;
+          @property (nonatomic, copy) NSString *displayName;
           @property (nonatomic, assign) uint32_t mask;
-          @property (nonatomic, assign) BOOL isStick;
-          @property (nonatomic, assign) BOOL isDpad;
+          @property (nonatomic, assign) NSInteger stickType; // 0=btn, 1=lstick, 2=rstick, 3=dpad
           @property (nonatomic, assign) BOOL editMode;
           @property (nonatomic, strong) UILabel *titleLabel;
           @property (nonatomic, strong) UIView *knobView;
           @end
 
           @implementation PadControlItem
-          - (instancetype)initWithId:(NSString *)cid title:(NSString *)title frame:(CGRect)frame mask:(uint32_t)mask {
+          - (instancetype)initWithId:(NSString *)cid name:(NSString *)name frame:(CGRect)frame mask:(uint32_t)mask {
               self = [super initWithFrame:frame];
               if (self) {
-                  _ctrlId = cid;
-                  _mask = mask;
+                  _ctrlId = cid; _displayName = name; _mask = mask;
                   self.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.65];
-                  self.layer.cornerRadius = frame.size.width / 2.0;
+                  self.layer.cornerRadius = MIN(frame.size.width, frame.size.height) / 2.0;
                   self.layer.borderWidth = 2.0;
                   self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.6].CGColor;
                   self.multipleTouchEnabled = YES;
-
                   _titleLabel = [[UILabel alloc] initWithFrame:self.bounds];
                   _titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                  _titleLabel.text = title;
+                  _titleLabel.text = name;
                   _titleLabel.textColor = [UIColor whiteColor];
                   _titleLabel.textAlignment = NSTextAlignmentCenter;
-                  _titleLabel.font = [UIFont boldSystemFontOfSize:16];
+                  _titleLabel.font = [UIFont boldSystemFontOfSize:14];
                   [self addSubview:_titleLabel];
               }
               return self;
           }
 
           - (void)setupStickKnob {
-              _isStick = YES;
               CGFloat ks = self.bounds.size.width * 0.42;
               _knobView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, ks, ks)];
               _knobView.center = CGPointMake(self.bounds.size.width/2, self.bounds.size.height/2);
@@ -162,32 +153,22 @@ jobs:
                   }
                   return;
               }
-
-              if (_isStick || _isDpad) {
+              if (_stickType > 0) {
                   if (ended) {
-                      if (_isStick) { gRightX = 0; gRightY = 0; _knobView.center = CGPointMake(self.bounds.size.width/2, self.bounds.size.height/2); }
-                      if (_isDpad) { gDpadX = 0; gDpadY = 0; gButtons &= ~(BTN_UP|BTN_DOWN|BTN_LEFT|BTN_RIGHT); }
+                      if (_stickType == 1) { gLeftX = 0; gLeftY = 0; _knobView.center = CGPointMake(self.bounds.size.width/2, self.bounds.size.height/2); }
+                      if (_stickType == 2) { gRightX = 0; gRightY = 0; _knobView.center = CGPointMake(self.bounds.size.width/2, self.bounds.size.height/2); }
+                      if (_stickType == 3) { gDpadX = 0; gDpadY = 0; gButtons &= ~(BTN_UP|BTN_DOWN|BTN_LEFT|BTN_RIGHT); }
                       return;
                   }
                   CGPoint pt = [touch locationInView:self];
                   CGFloat r = self.bounds.size.width / 2.0;
-                  CGFloat dx = (pt.x - r) / r;
-                  CGFloat dy = (pt.y - r) / r;
+                  CGFloat dx = (pt.x - r) / r, dy = (pt.y - r) / r;
                   CGFloat dist = hypotf(dx, dy);
                   if (dist > 1.0f) { dx /= dist; dy /= dist; }
-                  if (_isStick) {
-                      gRightX = dx;
-                      gRightY = -dy;
+                  if (_stickType == 1) {
+                      gLeftX = dx; gLeftY = -dy;
                       _knobView.center = CGPointMake(r + dx * (r * 0.6), r + dy * (r * 0.6));
-                  } else if (_isDpad) {
-                      gButtons &= ~(BTN_UP|BTN_DOWN|BTN_LEFT|BTN_RIGHT);
-                      gDpadX = (fabsf(dx) > 0.35f) ? (dx > 0 ? 1.0f : -1.0f) : 0.0f;
-                      gDpadY = (fabsf(dy) > 0.35f) ? (dy > 0 ? -1.0f : 1.0f) : 0.0f;
-                      if (dy < -0.35f) gButtons |= BTN_UP;
-                      if (dy >  0.35f) gButtons |= BTN_DOWN;
-                      if (dx < -0.35f) gButtons |= BTN_LEFT;
-                      if (dx >  0.35f) gButtons |= BTN_RIGHT;
-                  }
-              } else {
-                  if (ended) {
-                      gButtons &= ~_mask;
+                  } else if (_stickType == 2) {
+                      gRightX = dx; gRightY = -dy;
+                      _knobView.center = CGPointMake(r + dx * (r * 0.6), r + dy * (r * 0.6));
+                  } else if (_stickType == 3) {
