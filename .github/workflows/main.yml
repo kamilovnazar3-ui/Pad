@@ -4,23 +4,22 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Build
+      - name: Part 1
         run: |
-          python3 -c '
-          import zlib, base64
-          src = """#import <Foundation/Foundation.h>
+          cat << 'EOF' > Tweak.m
+          #import <Foundation/Foundation.h>
           #import <GameController/GameController.h>
           #import <UIKit/UIKit.h>
           #import <objc/runtime.h>
 
           static uint32_t gButtons = 0;
-          static float gRightX = 0.0f, gRightY = 0.0f, gLeftX = 0.0f, gLeftY = 0.0f, gDpadX = 0.0f, gDpadY = 0.0f;
+          static float gRightX = 0, gRightY = 0, gLeftX = 0, gLeftY = 0, gDpadX = 0, gDpadY = 0;
 
           enum {
-              BTN_A = 1 << 0, BTN_B = 1 << 1, BTN_X = 1 << 2, BTN_Y = 1 << 3,
-              BTN_L1 = 1 << 4, BTN_R1 = 1 << 5, BTN_L2 = 1 << 6, BTN_R2 = 1 << 7,
-              BTN_UP = 1 << 8, BTN_DOWN = 1 << 9, BTN_LEFT = 1 << 10, BTN_RIGHT = 1 << 11,
-              BTN_MENU = 1 << 12, BTN_OPT = 1 << 13, BTN_L3 = 1 << 14, BTN_R3 = 1 << 15
+              BTN_A = 1<<0, BTN_B = 1<<1, BTN_X = 1<<2, BTN_Y = 1<<3,
+              BTN_L1 = 1<<4, BTN_R1 = 1<<5, BTN_L2 = 1<<6, BTN_R2 = 1<<7,
+              BTN_UP = 1<<8, BTN_DOWN = 1<<9, BTN_LEFT = 1<<10, BTN_RIGHT = 1<<11,
+              BTN_MENU = 1<<12, BTN_OPT = 1<<13, BTN_L3 = 1<<14, BTN_R3 = 1<<15
           };
 
           static GCVirtualController *gHostVC = nil;
@@ -90,7 +89,11 @@ jobs:
                   if (mAxisVal) method_setImplementation(mAxisVal, (IMP)hook_value);
               });
           }
+          EOF
 
+      - name: Part 2
+        run: |
+          cat << 'EOF' >> Tweak.m
           @interface PadPassThroughView : UIView
           @end
           @implementation PadPassThroughView
@@ -121,10 +124,8 @@ jobs:
                   self.multipleTouchEnabled = YES;
                   _titleLabel = [[UILabel alloc] initWithFrame:self.bounds];
                   _titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                  _titleLabel.text = name;
-                  _titleLabel.textColor = [UIColor whiteColor];
-                  _titleLabel.textAlignment = NSTextAlignmentCenter;
-                  _titleLabel.font = [UIFont boldSystemFontOfSize:14];
+                  _titleLabel.text = name; _titleLabel.textColor = [UIColor whiteColor];
+                  _titleLabel.textAlignment = NSTextAlignmentCenter; _titleLabel.font = [UIFont boldSystemFontOfSize:14];
                   [self addSubview:_titleLabel];
               }
               return self;
@@ -163,12 +164,10 @@ jobs:
                   CGFloat dx = (pt.x - r) / r, dy = (pt.y - r) / r;
                   CGFloat dist = hypotf(dx, dy);
                   if (dist > 1.0f) { dx /= dist; dy /= dist; }
-                  if (_stickType == 1) {
-                      gLeftX = dx; gLeftY = -dy;
-                      _knobView.center = CGPointMake(r + dx * (r * 0.6), r + dy * (r * 0.6));
-                  } else if (_stickType == 2) {
-                      gRightX = dx; gRightY = -dy;
-                      _knobView.center = CGPointMake(r + dx * (r * 0.6), r + dy * (r * 0.6));
-                  } else if (_stickType == 3) {
+                  if (_stickType == 1) { gLeftX = dx; gLeftY = -dy; _knobView.center = CGPointMake(r + dx * (r * 0.6), r + dy * (r * 0.6)); }
+                  else if (_stickType == 2) { gRightX = dx; gRightY = -dy; _knobView.center = CGPointMake(r + dx * (r * 0.6), r + dy * (r * 0.6)); }
+                  else if (_stickType == 3) {
                       gButtons &= ~(BTN_UP|BTN_DOWN|BTN_LEFT|BTN_RIGHT);
                       gDpadX = (fabsf(dx) > 0.35f) ? (dx > 0 ? 1.0f : -1.0f) : 0.0f;
+                      gDpadY = (fabsf(dy) > 0.35f) ? (dy > 0 ? -1.0f : 1.0f) : 0.0f;
+                      if (dy < -0.35f) gButtons |= BTN_UP;
