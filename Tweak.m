@@ -74,7 +74,7 @@ static NSString *ButtonElementForKey(NSString *key) {
     static NSDictionary *map;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        map = @{@"A":GCInputButtonA, @"B":GCInputButtonB,
+        map = @{@"START":GCInputButtonMenu, @"A":GCInputButtonA, @"B":GCInputButtonB,
                @"X":GCInputButtonX, @"Y":GCInputButtonY,
                @"L1":GCInputLeftShoulder, @"R1":GCInputRightShoulder,
                @"L2":GCInputLeftTrigger, @"R2":GCInputRightTrigger};
@@ -153,7 +153,7 @@ static void PadReleaseStickForOwner(PadItem *owner, BOOL left) {
 
 static void PadResendInputs(void) {
     if (gVC && gVCConnected && gVC.controller) {
-        for (NSString *key in @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2"]) {
+        for (NSString *key in @[@"START", @"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2"]) {
             NSString *element = ButtonElementForKey(key);
             BOOL down = PadOwnersForKey(key).allObjects.count > 0;
             if (element) PadVCSetButton(gVC, (down ? 1.0 : 0.0), element);
@@ -178,7 +178,7 @@ static void PadForceReleaseAll(void) {
     if (gVC && gVCConnected && gVC.controller) {
         PadVCSetPosition(gVC, CGPointZero, GCInputLeftThumbstick);
         PadVCSetPosition(gVC, CGPointZero, GCInputRightThumbstick);
-        for (NSString *key in @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2"]) {
+        for (NSString *key in @[@"START", @"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2"]) {
             NSString *element = ButtonElementForKey(key);
             if (element) PadVCSetButton(gVC, 0, element);
         }
@@ -189,13 +189,13 @@ static void PadForceReleaseAll(void) {
 
 static NSArray<NSString *> *AllKeys(void) {
     return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2",
-             @"UP", @"DOWN", @"LEFT", @"RIGHT", @"LS", @"RS"];
+             @"UP", @"DOWN", @"LEFT", @"RIGHT", @"LS", @"RS", @"START"];
 }
 
 static NSString *PadLabel(NSString *k) {
     static NSDictionary *m;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ m = @{@"UP":@"▲", @"DOWN":@"▼", @"LEFT":@"◀", @"RIGHT":@"▶"}; });
+    dispatch_once(&once, ^{ m = @{@"START":@"START", @"UP":@"▲", @"DOWN":@"▼", @"LEFT":@"◀", @"RIGHT":@"▶"}; });
     return m[k] ?: k;
 }
 
@@ -417,6 +417,7 @@ static NSString *PadLabel(NSString *k) {
     [self addKey:@"X" fx:0.81 fy:0.68 size:58 alpha:0.6]; [self addKey:@"Y" fx:0.88 fy:0.54 size:58 alpha:0.6];
     [self addKey:@"L2" fx:0.06 fy:0.10 size:54 alpha:0.6]; [self addKey:@"L1" fx:0.06 fy:0.25 size:54 alpha:0.6];
     [self addKey:@"R2" fx:0.94 fy:0.10 size:54 alpha:0.6]; [self addKey:@"R1" fx:0.94 fy:0.25 size:54 alpha:0.6];
+    [self addKey:@"START" fx:0.50 fy:0.10 size:58 alpha:0.72];
     [self addKey:@"UP" fx:0.31 fy:0.61 size:48 alpha:0.62]; [self addKey:@"LEFT" fx:0.245 fy:0.75 size:48 alpha:0.62];
     [self addKey:@"RIGHT" fx:0.375 fy:0.75 size:48 alpha:0.62]; [self addKey:@"DOWN" fx:0.31 fy:0.89 size:48 alpha:0.62];
 }
@@ -426,6 +427,8 @@ static NSString *PadLabel(NSString *k) {
     for (NSDictionary *d in arr) { NSString *k=d[@"k"]; if (![AllKeys() containsObject:k]) continue;
         [self addKey:k fx:[d[@"x"] doubleValue] fy:[d[@"y"] doubleValue] size:[d[@"s"] doubleValue] alpha:[d[@"a"] doubleValue]]; }
     if (!_items.count) { [self buildDefault]; return; }
+    BOOL hasStart=NO; for (PadItem *it in _items) if ([it.key isEqualToString:@"START"]) { hasStart=YES; break; }
+    if (!hasStart) [self addKey:@"START" fx:0.50 fy:0.10 size:58 alpha:0.72];
     BOOL hasDpad=NO; for (PadItem *it in _items) if (PadIsDpadKey(it.key)) { hasDpad=YES; break; }
     if (!hasDpad) {
         [self addKey:@"UP" fx:0.31 fy:0.61 size:48 alpha:0.62]; [self addKey:@"LEFT" fx:0.245 fy:0.75 size:48 alpha:0.62];
@@ -456,7 +459,7 @@ static void ConnectMainVirtualController(void) {
         [NSSet setWithObjects:GCInputLeftThumbstick, GCInputRightThumbstick,
          GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
          GCInputLeftShoulder, GCInputRightShoulder,
-         GCInputLeftTrigger, GCInputRightTrigger, nil], @"Main controller");
+         GCInputLeftTrigger, GCInputRightTrigger, GCInputButtonMenu, nil], @"Main controller");
     if (!candidate) return;
 
     gVC=candidate;
@@ -466,6 +469,8 @@ static void ConnectMainVirtualController(void) {
             gVCConnecting=NO;
             if (gVC != candidate) return;
             gVCConnected=(err==nil && candidate.controller!=nil);
+            if (gVCConnected) candidate.controller.playerIndex = GCControllerPlayerIndex1;
+            if (gDpadVCConnected && gDpadVC.controller) gDpadVC.controller.playerIndex = GCControllerPlayerIndex1;
             if (!gVCConnected) {
                 NSLog(@"[Pad] Main controller connect failed: %@", err);
                 [candidate disconnect];
@@ -494,13 +499,17 @@ static void ConnectDpadVirtualController(void) {
             gDpadVCConnecting=NO;
             if (gDpadVC != candidate) return;
             gDpadVCConnected=(err==nil && candidate.controller!=nil);
+            if (gDpadVCConnected) candidate.controller.playerIndex = GCControllerPlayerIndex1;
+            if (gVCConnected && gVC.controller) gVC.controller.playerIndex = GCControllerPlayerIndex1;
             if (!gDpadVCConnected) {
                 NSLog(@"[Pad] D-pad controller connect failed: %@", err);
                 [candidate disconnect];
                 gDpadVC=nil;
             } else {
-                NSLog(@"[Pad] D-pad controller connected; controllers=%lu",
-                      (unsigned long)GCController.controllers.count);
+                NSLog(@"[Pad] D-pad controller connected; controllers=%lu playerIndex=%ld main=%ld",
+                      (unsigned long)GCController.controllers.count,
+                      (long)candidate.controller.playerIndex,
+                      (long)(gVC.controller ? gVC.controller.playerIndex : -1));
                 PadUpdateDpad();
             }
         });
