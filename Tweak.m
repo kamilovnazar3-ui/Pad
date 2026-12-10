@@ -47,9 +47,6 @@ static PadItem *gSel;
 static GCVirtualController *gVC;
 static BOOL gVCConnecting;
 static BOOL gVCConnected;
-static GCVirtualController *gDpadVC;
-static BOOL gDpadVCConnecting;
-static BOOL gDpadVCConnected;
 static NSMutableDictionary<NSString *, NSHashTable<PadItem *> *> *gButtonOwners;
 static NSMutableDictionary<NSString *, PadItem *> *gStickOwners;
 static NSMutableDictionary<NSString *, NSValue *> *gStickPositions;
@@ -60,10 +57,6 @@ static void PadVCSetPosition(GCVirtualController *vc, CGPoint position, NSString
     if (!vc || !element) return;
     if (@available(iOS 17.0, *)) {
         [vc setPosition:position forDirectionPadElement:element];
-        if ([element isEqualToString:GCInputDirectionPad]) {
-            NSLog(@"[Pad-DIAG] Dpad inject vc=%p xy=(%.2f,%.2f) connected=%d controller=%p",
-                  vc, position.x, position.y, (vc == gDpadVC ? gDpadVCConnected : gVCConnected), vc.controller);
-        }
     }
 }
 
@@ -101,20 +94,14 @@ static NSHashTable<PadItem *> *PadOwnersForKey(NSString *key) {
 }
 
 static void PadUpdateDpad(void) {
-    if (!gDpadVC || !gDpadVCConnected || !gDpadVC.controller) return;
-    float x = 0, y = 0;
-    if (PadOwnersForKey(@"LEFT").allObjects.count) x -= 1;
-    if (PadOwnersForKey(@"RIGHT").allObjects.count) x += 1;
-    if (PadOwnersForKey(@"UP").allObjects.count) y += 1;
-    if (PadOwnersForKey(@"DOWN").allObjects.count) y -= 1;
-    // Keep full digital magnitude on both axes for reliable diagonal D-pad presses.
-    CGPoint p = CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f);
-    NSLog(@"[Pad-DIAG] Dpad owners U=%lu D=%lu L=%lu R=%lu -> (%.2f,%.2f)",
-          (unsigned long)PadOwnersForKey(@"UP").allObjects.count,
-          (unsigned long)PadOwnersForKey(@"DOWN").allObjects.count,
-          (unsigned long)PadOwnersForKey(@"LEFT").allObjects.count,
-          (unsigned long)PadOwnersForKey(@"RIGHT").allObjects.count, p.x, p.y);
-    PadVCSetPosition(gDpadVC, p, GCInputDirectionPad);
+    // D-pad touch ownership is retained here while we identify the game's
+    // native command names. No second GCVirtualController is created.
+    NSUInteger u = PadOwnersForKey(@"UP").allObjects.count;
+    NSUInteger d = PadOwnersForKey(@"DOWN").allObjects.count;
+    NSUInteger l = PadOwnersForKey(@"LEFT").allObjects.count;
+    NSUInteger r = PadOwnersForKey(@"RIGHT").allObjects.count;
+    NSLog(@"[Pad-DIAG] Dpad owners U=%lu D=%lu L=%lu R=%lu",
+          (unsigned long)u, (unsigned long)d, (unsigned long)l, (unsigned long)r);
 }
 
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
@@ -122,7 +109,7 @@ static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
     NSHashTable<PadItem *> *owners = PadOwnersForKey(key);
     if (down) [owners addObject:owner]; else [owners removeObject:owner];
     if (PadIsDpadKey(key))
-        NSLog(@"[Pad-DIAG] Touch %@ %@ owner=%p", down ? @"DOWN" : @"UP", key, owner);
+        NSLog(@"[Pad-DIAG] overlay Dpad %@ %@ owner=%p", down ? @"DOWN" : @"UP", key, owner);
 
     if (PadIsDpadKey(key)) {
         PadUpdateDpad();
@@ -195,8 +182,6 @@ static void PadForceReleaseAll(void) {
             if (element) PadVCSetButton(gVC, 0, element);
         }
     }
-    if (gDpadVC && gDpadVCConnected && gDpadVC.controller)
-        PadVCSetPosition(gDpadVC, CGPointMake(0.5, 0.5), GCInputDirectionPad);
 }
 
 static NSArray<NSString *> *AllKeys(void) {
@@ -482,52 +467,14 @@ static void ConnectMainVirtualController(void) {
             if (gVC != candidate) return;
             gVCConnected=(err==nil && candidate.controller!=nil);
             if (gVCConnected) candidate.controller.playerIndex = GCControllerPlayerIndex1;
-            if (gDpadVCConnected && gDpadVC.controller) gDpadVC.controller.playerIndex = GCControllerPlayerIndex1;
             if (!gVCConnected) {
                 NSLog(@"[Pad] Main controller connect failed: %@", err);
                 [candidate disconnect];
                 gVC=nil;
             } else {
-                NSLog(@"[Pad] Main controller connected; controllers=%lu controller=%p extended=%d gamepad=%d micro=%d",
-                      (unsigned long)GCController.controllers.count, candidate.controller,
-                      candidate.controller.extendedGamepad != nil, candidate.controller.gamepad != nil,
-                      candidate.controller.microGamepad != nil);
+                NSLog(@"[Pad] Main controller connected; controllers=%lu",
+                      (unsigned long)GCController.controllers.count);
                 PadResendInputs();
-            }
-        });
-    }];
-}
-
-static void ConnectDpadVirtualController(void) {
-    if (gDpadVC || gDpadVCConnecting) return;
-
-    // A separate D-pad-only controller is required by GCVirtualController.
-    GCVirtualController *candidate=CreateVirtualController(
-        [NSSet setWithObject:GCInputDirectionPad], @"D-pad controller");
-    if (!candidate) return;
-
-    gDpadVC=candidate;
-    gDpadVCConnecting=YES;
-    [candidate connectWithReplyHandler:^(NSError *err) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            gDpadVCConnecting=NO;
-            if (gDpadVC != candidate) return;
-            gDpadVCConnected=(err==nil && candidate.controller!=nil);
-            if (gDpadVCConnected) candidate.controller.playerIndex = GCControllerPlayerIndex1;
-            if (gVCConnected && gVC.controller) gVC.controller.playerIndex = GCControllerPlayerIndex1;
-            if (!gDpadVCConnected) {
-                NSLog(@"[Pad] D-pad controller connect failed: %@", err);
-                [candidate disconnect];
-                gDpadVC=nil;
-            } else {
-                NSLog(@"[Pad] D-pad controller connected; controllers=%lu playerIndex=%ld main=%ld controller=%p extended=%d gamepad=%d micro=%d dpad=%d",
-                      (unsigned long)GCController.controllers.count,
-                      (long)candidate.controller.playerIndex,
-                      (long)(gVC.controller ? gVC.controller.playerIndex : -1), candidate.controller,
-                      candidate.controller.extendedGamepad != nil, candidate.controller.gamepad != nil,
-                      candidate.controller.microGamepad != nil,
-                      candidate.controller.extendedGamepad.dpad != nil || candidate.controller.gamepad.dpad != nil || candidate.controller.microGamepad.dpad != nil);
-                PadUpdateDpad();
             }
         });
     }];
@@ -535,7 +482,78 @@ static void ConnectDpadVirtualController(void) {
 
 static void SetupVC(void) {
     ConnectMainVirtualController();
-    ConnectDpadVirtualController();
+}
+
+#pragma mark - Native GTA IV touch command diagnostics
+
+// These selectors are present in the Liberty executable. The hook only logs
+// their live arguments and forwards the call unchanged; it does not invent or
+// inject any command names.
+typedef void (*PadNativeCommandIMP)(id, SEL, id, BOOL);
+static PadNativeCommandIMP gOriginalNativePress;
+static PadNativeCommandIMP gOriginalNativeSet;
+static BOOL gNativePressHooked;
+static BOOL gNativeSetHooked;
+static BOOL gNativeClassMissingLogged;
+
+static NSString *PadDescribeNativeArgument(id arg) {
+    if (!arg) return @"(nil)";
+    if ([arg isKindOfClass:NSString.class]) return [NSString stringWithFormat:@"%@<NSString>", arg];
+    return [NSString stringWithFormat:@"<%@:%p>", NSStringFromClass([arg class]), arg];
+}
+
+static void PadNativePressHook(id self, SEL cmd, id key, BOOL down) {
+    NSLog(@"[Pad-NATIVE] press:down: key=%@ down=%d view=%p",
+          PadDescribeNativeArgument(key), down, self);
+    if (gOriginalNativePress) gOriginalNativePress(self, cmd, key, down);
+}
+
+static void PadNativeSetHook(id self, SEL cmd, id key, BOOL down) {
+    NSLog(@"[Pad-NATIVE] set:down: key=%@ down=%d view=%p",
+          PadDescribeNativeArgument(key), down, self);
+    if (gOriginalNativeSet) gOriginalNativeSet(self, cmd, key, down);
+}
+
+static void PadInstallNativeCommandHooks(void) {
+    Class cls = NSClassFromString(@"GtaivTouchView");
+    if (!cls) {
+        if (!gNativeClassMissingLogged) {
+            NSLog(@"[Pad-NATIVE] GtaivTouchView not loaded yet; will retry");
+            gNativeClassMissingLogged = YES;
+        }
+        return;
+    }
+    gNativeClassMissingLogged = NO;
+
+    if (!gNativePressHooked) {
+        SEL sel = sel_registerName("press:down:");
+        Method method = class_getInstanceMethod(cls, sel);
+        if (method) {
+            const char *encoding = method_getTypeEncoding(method);
+            IMP old = method_getImplementation(method);
+            gOriginalNativePress = (PadNativeCommandIMP)old;
+            method_setImplementation(method, (IMP)PadNativePressHook);
+            gNativePressHooked = YES;
+            NSLog(@"[Pad-NATIVE] hooked press:down: encoding=%s", encoding ?: "(null)");
+        } else {
+            NSLog(@"[Pad-NATIVE] selector press:down: not found");
+        }
+    }
+
+    if (!gNativeSetHooked) {
+        SEL sel = sel_registerName("set:down:");
+        Method method = class_getInstanceMethod(cls, sel);
+        if (method) {
+            const char *encoding = method_getTypeEncoding(method);
+            IMP old = method_getImplementation(method);
+            gOriginalNativeSet = (PadNativeCommandIMP)old;
+            method_setImplementation(method, (IMP)PadNativeSetHook);
+            gNativeSetHooked = YES;
+            NSLog(@"[Pad-NATIVE] hooked set:down: encoding=%s", encoding ?: "(null)");
+        } else {
+            NSLog(@"[Pad-NATIVE] selector set:down: not found");
+        }
+    }
 }
 
 #pragma mark - Overlay
@@ -564,7 +582,9 @@ static void AttachOverlay(void) {
     [kw bringSubviewToFront:gRoot];
 }
 static void Tick(void) {
-    SetupVC(); AttachOverlay();
+    SetupVC();
+    PadInstallNativeCommandHooks();
+    AttachOverlay();
     if (UIApplication.sharedApplication.applicationState==UIApplicationStateActive && gRoot)
         for (PadItem *it in [gRoot.items copy]) [it validateTouch];
 }
@@ -572,6 +592,7 @@ static void Tick(void) {
 __attribute__((constructor)) static void PadInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         gButtonOwners=[NSMutableDictionary new]; gStickOwners=[NSMutableDictionary new]; gStickPositions=[NSMutableDictionary new];
+        NSLog(@"[Pad] Diagnostic build: main controller only; native D-pad command tracing enabled");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             Tick();
             NSTimer *timer=[NSTimer timerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t){ Tick(); }];
@@ -585,9 +606,6 @@ __attribute__((constructor)) static void PadInit(void) {
                 GCController *gone=n.object;
                 if (gVC && gone==gVC.controller) {
                     gVCConnected=NO; gVC=nil; gVCConnecting=NO;
-                }
-                if (gDpadVC && gone==gDpadVC.controller) {
-                    gDpadVCConnected=NO; gDpadVC=nil; gDpadVCConnecting=NO;
                 }
                 PadForceReleaseAll(); SetupVC();
             }];
