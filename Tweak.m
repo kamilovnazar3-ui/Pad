@@ -47,6 +47,9 @@ static PadItem *gSel;
 static GCVirtualController *gVC;
 static BOOL gVCConnecting;
 static BOOL gVCConnected;
+static GCVirtualController *gDpadVC;
+static BOOL gDpadVCConnecting;
+static BOOL gDpadVCConnected;
 static NSMutableDictionary<NSString *, NSHashTable<PadItem *> *> *gButtonOwners;
 static NSMutableDictionary<NSString *, PadItem *> *gStickOwners;
 static NSMutableDictionary<NSString *, NSValue *> *gStickPositions;
@@ -94,14 +97,14 @@ static NSHashTable<PadItem *> *PadOwnersForKey(NSString *key) {
 }
 
 static void PadUpdateDpad(void) {
-    if (!gVC || !gVCConnected || !gVC.controller) return;
+    if (!gDpadVC || !gDpadVCConnected || !gDpadVC.controller) return;
     float x = 0, y = 0;
     if (PadOwnersForKey(@"LEFT").allObjects.count) x -= 1;
     if (PadOwnersForKey(@"RIGHT").allObjects.count) x += 1;
     if (PadOwnersForKey(@"UP").allObjects.count) y += 1;
     if (PadOwnersForKey(@"DOWN").allObjects.count) y -= 1;
     // Keep full digital magnitude on both axes for reliable diagonal D-pad presses.
-    PadVCSetPosition(gVC, CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f), GCInputDirectionPad);
+    PadVCSetPosition(gDpadVC, CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f), GCInputDirectionPad);
 }
 
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
@@ -163,8 +166,8 @@ static void PadResendInputs(void) {
             PadVCSetPosition(gVC, gStickPositions[@"RS"].CGPointValue, GCInputRightThumbstick);
         else
             PadVCSetPosition(gVC, CGPointZero, GCInputRightThumbstick);
-        PadUpdateDpad();
     }
+    PadUpdateDpad();
 }
 
 static void PadForceReleaseAll(void) {
@@ -180,8 +183,8 @@ static void PadForceReleaseAll(void) {
             if (element) PadVCSetButton(gVC, 0, element);
         }
     }
-    if (gVC && gVCConnected && gVC.controller)
-        PadVCSetPosition(gVC, CGPointMake(0.5, 0.5), GCInputDirectionPad);
+    if (gDpadVC && gDpadVCConnected && gDpadVC.controller)
+        PadVCSetPosition(gDpadVC, CGPointMake(0.5, 0.5), GCInputDirectionPad);
 }
 
 static NSArray<NSString *> *AllKeys(void) {
@@ -444,17 +447,16 @@ static GCVirtualController *CreateVirtualController(NSSet<NSString *> *elements,
     return nil;
 }
 
-static void SetupVC(void) {
+static void ConnectMainVirtualController(void) {
     if (gVC || gVCConnecting) return;
 
-    // Keep every input on ONE GCController. Some games (and compatibility
-    // layers) select only one controller and silently ignore a second one.
+    // Main controller: thumbsticks and action buttons only.
+    // Apple omits the D-pad if it shares a configuration with the left stick.
     GCVirtualController *candidate=CreateVirtualController(
         [NSSet setWithObjects:GCInputLeftThumbstick, GCInputRightThumbstick,
-         GCInputDirectionPad,
          GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
          GCInputLeftShoulder, GCInputRightShoulder,
-         GCInputLeftTrigger, GCInputRightTrigger, nil], @"Unified controller");
+         GCInputLeftTrigger, GCInputRightTrigger, nil], @"Main controller");
     if (!candidate) return;
 
     gVC=candidate;
@@ -465,16 +467,49 @@ static void SetupVC(void) {
             if (gVC != candidate) return;
             gVCConnected=(err==nil && candidate.controller!=nil);
             if (!gVCConnected) {
-                NSLog(@"[Pad] Controller connect failed: %@", err);
+                NSLog(@"[Pad] Main controller connect failed: %@", err);
                 [candidate disconnect];
                 gVC=nil;
             } else {
-                NSLog(@"[Pad] Unified controller connected; controllers=%lu",
+                NSLog(@"[Pad] Main controller connected; controllers=%lu",
                       (unsigned long)GCController.controllers.count);
                 PadResendInputs();
             }
         });
     }];
+}
+
+static void ConnectDpadVirtualController(void) {
+    if (gDpadVC || gDpadVCConnecting) return;
+
+    // A separate D-pad-only controller is required by GCVirtualController.
+    GCVirtualController *candidate=CreateVirtualController(
+        [NSSet setWithObject:GCInputDirectionPad], @"D-pad controller");
+    if (!candidate) return;
+
+    gDpadVC=candidate;
+    gDpadVCConnecting=YES;
+    [candidate connectWithReplyHandler:^(NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gDpadVCConnecting=NO;
+            if (gDpadVC != candidate) return;
+            gDpadVCConnected=(err==nil && candidate.controller!=nil);
+            if (!gDpadVCConnected) {
+                NSLog(@"[Pad] D-pad controller connect failed: %@", err);
+                [candidate disconnect];
+                gDpadVC=nil;
+            } else {
+                NSLog(@"[Pad] D-pad controller connected; controllers=%lu",
+                      (unsigned long)GCController.controllers.count);
+                PadUpdateDpad();
+            }
+        });
+    }];
+}
+
+static void SetupVC(void) {
+    ConnectMainVirtualController();
+    ConnectDpadVirtualController();
 }
 
 #pragma mark - Overlay
@@ -522,7 +557,12 @@ __attribute__((constructor)) static void PadInit(void) {
             [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){ PadForceReleaseAll(); }];
             [nc addObserverForName:GCControllerDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
                 GCController *gone=n.object;
-                if (gVC && gone==gVC.controller) { gVCConnected=NO; gVC=nil; gVCConnecting=NO; }
+                if (gVC && gone==gVC.controller) {
+                    gVCConnected=NO; gVC=nil; gVCConnecting=NO;
+                }
+                if (gDpadVC && gone==gDpadVC.controller) {
+                    gDpadVCConnected=NO; gDpadVC=nil; gDpadVCConnecting=NO;
+                }
                 PadForceReleaseAll(); SetupVC();
             }];
         });
