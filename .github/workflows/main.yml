@@ -13,9 +13,12 @@ jobs:
 
           static GCVirtualController *vc = nil;
 
-          static void startPad(void) {
+          static void reconnectPad(void) {
               if (@available(iOS 15.0, *)) {
-                  if (vc != nil) return;
+                  if (vc != nil) {
+                      [vc disconnect];
+                      vc = nil;
+                  }
                   GCVirtualControllerConfiguration *cfg = [[GCVirtualControllerConfiguration alloc] init];
                   cfg.elements = [NSSet setWithObjects:
                       GCInputDirectionPad,
@@ -38,11 +41,19 @@ jobs:
 
           __attribute__((constructor))
           static void initPad(void) {
+              // Первый запуск через 2 сек, второй — через 7 сек (когда SDL3 уже открыл главное окно игры)
               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                  startPad();
+                  reconnectPad();
               });
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  reconnectPad();
+              });
+              // Повторное подключение при появлении нового игрового окна или выходе из фона
+              [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+                  reconnectPad();
+              }];
               [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
-                  startPad();
+                  reconnectPad();
               }];
           }
           EOF
