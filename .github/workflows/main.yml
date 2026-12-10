@@ -1,0 +1,33 @@
+name: Build VirtualPad Dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile VirtualPad.dylib
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -dynamiclib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework GameController \
+            Tweak.m -o VirtualPad.dylib
+          
+          ldid -S VirtualPad.dylib || codesign -f -s - VirtualPad.dylib
+
+      - name: Upload VirtualPad.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirtualPad-dylib
+          path: VirtualPad.dylib
