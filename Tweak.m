@@ -60,6 +60,10 @@ static void PadVCSetPosition(GCVirtualController *vc, CGPoint position, NSString
     if (!vc || !element) return;
     if (@available(iOS 17.0, *)) {
         [vc setPosition:position forDirectionPadElement:element];
+        if ([element isEqualToString:GCInputDirectionPad]) {
+            NSLog(@"[Pad-DIAG] Dpad inject vc=%p xy=(%.2f,%.2f) connected=%d controller=%p",
+                  vc, position.x, position.y, (vc == gDpadVC ? gDpadVCConnected : gVCConnected), vc.controller);
+        }
     }
 }
 
@@ -104,13 +108,21 @@ static void PadUpdateDpad(void) {
     if (PadOwnersForKey(@"UP").allObjects.count) y += 1;
     if (PadOwnersForKey(@"DOWN").allObjects.count) y -= 1;
     // Keep full digital magnitude on both axes for reliable diagonal D-pad presses.
-    PadVCSetPosition(gDpadVC, CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f), GCInputDirectionPad);
+    CGPoint p = CGPointMake(0.5f + x * 0.5f, 0.5f - y * 0.5f);
+    NSLog(@"[Pad-DIAG] Dpad owners U=%lu D=%lu L=%lu R=%lu -> (%.2f,%.2f)",
+          (unsigned long)PadOwnersForKey(@"UP").allObjects.count,
+          (unsigned long)PadOwnersForKey(@"DOWN").allObjects.count,
+          (unsigned long)PadOwnersForKey(@"LEFT").allObjects.count,
+          (unsigned long)PadOwnersForKey(@"RIGHT").allObjects.count, p.x, p.y);
+    PadVCSetPosition(gDpadVC, p, GCInputDirectionPad);
 }
 
 static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
     if (!owner || !gButtonOwners) return;
     NSHashTable<PadItem *> *owners = PadOwnersForKey(key);
     if (down) [owners addObject:owner]; else [owners removeObject:owner];
+    if (PadIsDpadKey(key))
+        NSLog(@"[Pad-DIAG] Touch %@ %@ owner=%p", down ? @"DOWN" : @"UP", key, owner);
 
     if (PadIsDpadKey(key)) {
         PadUpdateDpad();
@@ -476,8 +488,10 @@ static void ConnectMainVirtualController(void) {
                 [candidate disconnect];
                 gVC=nil;
             } else {
-                NSLog(@"[Pad] Main controller connected; controllers=%lu",
-                      (unsigned long)GCController.controllers.count);
+                NSLog(@"[Pad] Main controller connected; controllers=%lu controller=%p extended=%d gamepad=%d micro=%d",
+                      (unsigned long)GCController.controllers.count, candidate.controller,
+                      candidate.controller.extendedGamepad != nil, candidate.controller.gamepad != nil,
+                      candidate.controller.microGamepad != nil);
                 PadResendInputs();
             }
         });
@@ -506,10 +520,13 @@ static void ConnectDpadVirtualController(void) {
                 [candidate disconnect];
                 gDpadVC=nil;
             } else {
-                NSLog(@"[Pad] D-pad controller connected; controllers=%lu playerIndex=%ld main=%ld",
+                NSLog(@"[Pad] D-pad controller connected; controllers=%lu playerIndex=%ld main=%ld controller=%p extended=%d gamepad=%d micro=%d dpad=%d",
                       (unsigned long)GCController.controllers.count,
                       (long)candidate.controller.playerIndex,
-                      (long)(gVC.controller ? gVC.controller.playerIndex : -1));
+                      (long)(gVC.controller ? gVC.controller.playerIndex : -1), candidate.controller,
+                      candidate.controller.extendedGamepad != nil, candidate.controller.gamepad != nil,
+                      candidate.controller.microGamepad != nil,
+                      candidate.controller.extendedGamepad.dpad != nil || candidate.controller.gamepad.dpad != nil || candidate.controller.microGamepad.dpad != nil);
                 PadUpdateDpad();
             }
         });
