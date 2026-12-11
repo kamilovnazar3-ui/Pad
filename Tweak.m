@@ -6,6 +6,7 @@
 #import <stdint.h>
 #import <stdbool.h>
 #import <string.h>
+#import <stdlib.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -937,8 +938,13 @@ static void Tick(void) {
 }
 
 __attribute__((constructor)) static void PadInit(void) {
+    // The game checks GTAIV_TOUCH inside GtaivTouchStart during startup.
+    // Set it before the game's main startup path runs so the native touch
+    // driver and its own virtual joystick are created normally.
+    int touchEnvResult = setenv("GTAIV_TOUCH", "1", 1);
     const char *touchEnv = getenv("GTAIV_TOUCH");
-    NSLog(@"[Pad-TOUCH] GTAIV_TOUCH environment=%@",
+    NSLog(@"[Pad-TOUCH] GTAIV_TOUCH forced to 1 (setenv=%d, current=%@)",
+          touchEnvResult,
           touchEnv ? [NSString stringWithUTF8String:touchEnv] : @"(unset)");
     dispatch_async(dispatch_get_main_queue(), ^{
         gButtonOwners=[NSMutableDictionary new]; gStickOwners=[NSMutableDictionary new]; gStickPositions=[NSMutableDictionary new];
