@@ -133,19 +133,37 @@ static bool PadHookSDLGetGamepadButton(void *gamepad, int button) {
 typedef bool (*PadSDLIsJoystickVirtualFn)(uint32_t joystickID);
 static volatile int32_t gTouchUIHookInstalled;
 static volatile int32_t gTouchUIHookCalls;
-static __weak UIView *gNativeTouchView;
+static UIView *gNativeTouchView;
 typedef void (*PadTouchDriverSetViewFn)(id, SEL, id);
+typedef id (*PadTouchDriverGetViewFn)(id, SEL);
+typedef void (*PadTouchDriverFrameFn)(id, SEL, id);
 static PadTouchDriverSetViewFn gOriginalTouchDriverSetView;
+static PadTouchDriverGetViewFn gOriginalTouchDriverGetView;
+static PadTouchDriverFrameFn gOriginalTouchDriverFrame;
 static volatile int32_t gTouchDriverViewHookInstalled;
 static volatile int32_t gNativeTouchViewFoundLogged;
 static volatile int32_t gNativeTouchViewRestoreLogged;
+static volatile int32_t gNativeTouchFrameHookCalls;
+static const struct mach_header *gTouchUIImageHeader;
+static intptr_t gTouchUIImageSlide;
+static UIWindow *FindKeyWindow(void);
+static void PadInspectTouchUIImage(const struct mach_header *header, intptr_t slide);
+static void PadHookTouchDriverFrame(id self, SEL _cmd, id link);
 
-static bool PadHookSDLIsJoystickVirtual(void *joystick) {
+static bool PadHookSDLIsJoystickVirtual(uint32_t joystickID) {
     int32_t calls = __atomic_add_fetch(&gTouchUIHookCalls, 1, __ATOMIC_RELAXED);
-    if (calls <= 5) {
-        NSLog(@"[Pad-TOUCH] SDL_IsJoystickVirtual called (%d), joystick=%p -> YES", calls, joystick);
+    if (calls <= 8) {
+        NSLog(@"[Pad-TOUCH] SDL_IsJoystickVirtual called (%d), id=%u -> YES", calls, joystickID);
     }
     return true;
+}
+
+static id PadHookTouchDriverGetView(id self, SEL _cmd) {
+    id view = gOriginalTouchDriverGetView ? gOriginalTouchDriverGetView(self, _cmd) : nil;
+    if ([view isKindOfClass:UIView.class]) {
+        gNativeTouchView = (UIView *)view;
+    }
+    return view;
 }
 
 static void PadHookTouchDriverSetView(id self, SEL _cmd, id view) {
@@ -166,20 +184,33 @@ static void PadInstallTouchDriverViewHook(void) {
     if (__atomic_load_n(&gTouchDriverViewHookInstalled, __ATOMIC_ACQUIRE)) return;
     Class cls = objc_getClass("GtaivTouchDriver");
     if (!cls) return;
-    SEL sel = sel_registerName("setView:");
-    Method method = class_getInstanceMethod(cls, sel);
-    if (!method) {
-        NSLog(@"[Pad-TOUCH] GtaivTouchDriver setView: method not found");
-        __atomic_store_n(&gTouchDriverViewHookInstalled, 1, __ATOMIC_RELEASE);
-        return;
+
+    Method getter = class_getInstanceMethod(cls, sel_registerName("view"));
+    Method setter = class_getInstanceMethod(cls, sel_registerName("setView:"));
+    Method frame = class_getInstanceMethod(cls, sel_registerName("frame:"));
+    if (!getter || !setter || !frame) {
+        NSLog(@"[Pad-TOUCH] driver methods missing: view=%d setView=%d frame=%d",
+              getter != NULL, setter != NULL, frame != NULL);
+        return; // Retry on the next SetupVC tick.
     }
-    IMP current = method_getImplementation(method);
+
+    IMP current = method_getImplementation(getter);
+    if (current != (IMP)PadHookTouchDriverGetView) {
+        gOriginalTouchDriverGetView = (PadTouchDriverGetViewFn)method_setImplementation(
+            getter, (IMP)PadHookTouchDriverGetView);
+    }
+    current = method_getImplementation(setter);
     if (current != (IMP)PadHookTouchDriverSetView) {
         gOriginalTouchDriverSetView = (PadTouchDriverSetViewFn)method_setImplementation(
-            method, (IMP)PadHookTouchDriverSetView);
+            setter, (IMP)PadHookTouchDriverSetView);
+    }
+    current = method_getImplementation(frame);
+    if (current != (IMP)PadHookTouchDriverFrame) {
+        gOriginalTouchDriverFrame = (PadTouchDriverFrameFn)method_setImplementation(
+            frame, (IMP)PadHookTouchDriverFrame);
     }
     __atomic_store_n(&gTouchDriverViewHookInstalled, 1, __ATOMIC_RELEASE);
-    NSLog(@"[Pad-TOUCH] hooked GtaivTouchDriver setView:");
+    NSLog(@"[Pad-TOUCH] hooked GtaivTouchDriver view, setView: and frame:");
 }
 
 static UIView *PadFindNativeTouchView(UIView *root) {
@@ -190,6 +221,12 @@ static UIView *PadFindNativeTouchView(UIView *root) {
         if (found) return found;
     }
     return nil;
+}
+
+static UIView *PadNativeTouchHostView(void) {
+    UIWindow *window = FindKeyWindow();
+    UIViewController *root = window.rootViewController;
+    return root.view;
 }
 
 static void PadRestoreNativeTouchView(void) {
@@ -206,14 +243,21 @@ static void PadRestoreNativeTouchView(void) {
     }
     if (!v) {
         if (!__atomic_exchange_n(&gNativeTouchViewFoundLogged, 1, __ATOMIC_ACQ_REL))
-            NSLog(@"[Pad-TOUCH] GtaivTouchView not found in window hierarchy; waiting for driver setView:");
+            NSLog(@"[Pad-TOUCH] driver has not exposed GtaivTouchView yet");
         return;
+    }
+
+    UIView *host = PadNativeTouchHostView();
+    if (!v.superview && host) {
+        v.frame = host.bounds;
+        v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [host addSubview:v];
+        NSLog(@"[Pad-TOUCH] reattached native view to root controller view; frame=%@", NSStringFromCGRect(v.frame));
     }
     BOOL changed = v.hidden || v.alpha < 0.99 || !v.userInteractionEnabled;
     if (v.hidden) v.hidden = NO;
     if (v.alpha < 0.99) v.alpha = 1.0;
     if (!v.userInteractionEnabled) v.userInteractionEnabled = YES;
-    if (v.superview) [v.superview bringSubviewToFront:v];
     if (changed && !__atomic_exchange_n(&gNativeTouchViewRestoreLogged, 1, __ATOMIC_ACQ_REL)) {
         NSLog(@"[Pad-TOUCH] restored native touch view visibility/input; parent=%@ frame=%@",
               v.superview ? NSStringFromClass(v.superview.class) : @"(nil)",
@@ -390,6 +434,41 @@ static void PadInspectTouchUIImage(const struct mach_header *header, intptr_t sl
     }
 }
 
+static void PadHookTouchDriverFrame(id self, SEL _cmd, id link) {
+    PadTouchDriverFrameFn original = gOriginalTouchDriverFrame;
+    if (original) original(self, _cmd, link);
+
+    // Refresh the import slot after the game frame. If the runtime or another
+    // loader path rewrote it since setup, restore our hook for the next frame.
+    const struct mach_header *header = gTouchUIImageHeader;
+    if (header) PadInspectTouchUIImage(header, gTouchUIImageSlide);
+
+    // The game can hide or detach GtaivTouchView in the same frame. Capture
+    // the driver's actual retained view and restore it after the game update.
+    PadTouchDriverGetViewFn getView = gOriginalTouchDriverGetView;
+    UIView *view = getView ? getView(self, sel_registerName("view")) : nil;
+    if (view) {
+        gNativeTouchView = view;
+        UIView *host = PadNativeTouchHostView();
+        if (!view.superview && host) {
+            view.frame = host.bounds;
+            view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [host addSubview:view];
+            NSLog(@"[Pad-TOUCH] frame hook reattached GtaivTouchView to host");
+        }
+        if (view.hidden) view.hidden = NO;
+        if (view.alpha < 0.99) view.alpha = 1.0;
+        if (!view.userInteractionEnabled) view.userInteractionEnabled = YES;
+    }
+
+    int32_t calls = __atomic_add_fetch(&gNativeTouchFrameHookCalls, 1, __ATOMIC_RELAXED);
+    if (calls <= 4) {
+        NSLog(@"[Pad-TOUCH] frame hook #%d; view=%@; SDL hook calls=%d",
+              calls, view ? NSStringFromClass(view.class) : @"nil",
+              __atomic_load_n(&gTouchUIHookCalls, __ATOMIC_RELAXED));
+    }
+}
+
 static void PadImageAdded(const struct mach_header *header, intptr_t slide) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -400,7 +479,11 @@ static void PadImageAdded(const struct mach_header *header, intptr_t slide) {
         } else if (name) {
             const char *base = strrchr(name, '/');
             base = base ? base + 1 : name;
-            if (strcmp(base, "gtaiv") == 0) PadInspectTouchUIImage(header, slide);
+            if (strcmp(base, "gtaiv") == 0) {
+                gTouchUIImageHeader = header;
+                gTouchUIImageSlide = slide;
+                PadInspectTouchUIImage(header, slide);
+            }
         }
         return;
     }
@@ -854,6 +937,9 @@ static void Tick(void) {
 }
 
 __attribute__((constructor)) static void PadInit(void) {
+    const char *touchEnv = getenv("GTAIV_TOUCH");
+    NSLog(@"[Pad-TOUCH] GTAIV_TOUCH environment=%@",
+          touchEnv ? [NSString stringWithUTF8String:touchEnv] : @"(unset)");
     dispatch_async(dispatch_get_main_queue(), ^{
         gButtonOwners=[NSMutableDictionary new]; gStickOwners=[NSMutableDictionary new]; gStickPositions=[NSMutableDictionary new];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
