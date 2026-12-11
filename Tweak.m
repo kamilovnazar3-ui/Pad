@@ -109,6 +109,7 @@ static NSHashTable<PadItem *> *PadOwnersForKey(NSString *key) {
 typedef bool (*PadSDLGetGamepadButtonFn)(void *gamepad, int button);
 static PadSDLGetGamepadButtonFn gOriginalSDLGetGamepadButton;
 static volatile int32_t gDpadMask;
+static volatile int32_t gL3Pressed;
 static volatile int32_t gDpadHookInstalled;
 static volatile int32_t gDpadHookLogOnce;
 static volatile int32_t gDpadHookCallbackRegistered;
@@ -116,10 +117,25 @@ static volatile int32_t gDpadHookCallbackRegistered;
 static bool PadHookSDLGetGamepadButton(void *gamepad, int button) {
     PadSDLGetGamepadButtonFn original = gOriginalSDLGetGamepadButton;
     bool realValue = original ? original(gamepad, button) : false;
+    // SDL_GamepadButton: LEFT_STICK=7, DPAD_UP..RIGHT=11..14.
+    if (button == 7) {
+        return realValue || (__atomic_load_n(&gL3Pressed, __ATOMIC_RELAXED) != 0);
+    }
     if (button < 11 || button > 14) return realValue;
     int32_t mask = __atomic_load_n(&gDpadMask, __ATOMIC_RELAXED);
     int32_t bit = 1 << (button - 11);
     return realValue || ((mask & bit) != 0);
+}
+
+// The game's GtaivTouchDriver hides its native touch layer whenever any
+// enumerated controller is reported as non-virtual. This import is used by
+// that driver to make that decision. Keep the native touch layer available.
+typedef bool (*PadSDLIsJoystickVirtualFn)(uint32_t joystickID);
+static volatile int32_t gTouchUIHookInstalled;
+
+static bool PadHookSDLIsJoystickVirtual(uint32_t joystickID) {
+    (void)joystickID;
+    return true;
 }
 
 static BOOL PadPatchImportSection(const struct mach_header_64 *mh, intptr_t slide,
@@ -213,6 +229,84 @@ static void PadInspectImage(const struct mach_header *header, intptr_t slide) {
     }
 }
 
+static BOOL PadPatchTouchUIImportSection(intptr_t slide,
+                                         const struct section_64 *sect,
+                                         const struct symtab_command *symtab,
+                                         const struct dysymtab_command *dysymtab,
+                                         uintptr_t linkeditBase) {
+    uint32_t type = sect->flags & SECTION_TYPE;
+    if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS &&
+        type != S_LAZY_DYLIB_SYMBOL_POINTERS && strcmp(sect->sectname, "__got") != 0) return NO;
+    if (!symtab || !dysymtab || !dysymtab->nindirectsyms) return NO;
+
+    uint32_t *indirect = (uint32_t *)(linkeditBase + dysymtab->indirectsymoff);
+    struct nlist_64 *symbols = (struct nlist_64 *)(linkeditBase + symtab->symoff);
+    const char *strings = (const char *)(linkeditBase + symtab->stroff);
+    uintptr_t *slots = (uintptr_t *)(slide + sect->addr);
+    uint32_t count = (uint32_t)(sect->size / sizeof(uintptr_t));
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t symIndex = indirect[sect->reserved1 + i];
+        if (symIndex == INDIRECT_SYMBOL_LOCAL || symIndex == INDIRECT_SYMBOL_ABS ||
+            (symIndex & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) != 0 ||
+            symIndex >= symtab->nsyms) continue;
+        uint32_t strIndex = symbols[symIndex].n_un.n_strx;
+        if (!strIndex || strIndex >= symtab->strsize) continue;
+        if (strcmp(strings + strIndex, "_SDL_IsJoystickVirtual") != 0) continue;
+
+        uintptr_t *slot = &slots[i];
+        if (*slot == (uintptr_t)&PadHookSDLIsJoystickVirtual) {
+            __atomic_store_n(&gTouchUIHookInstalled, 1, __ATOMIC_RELEASE);
+            return YES;
+        }
+        vm_size_t pageSize = (vm_size_t)vm_page_size;
+        vm_address_t page = ((vm_address_t)slot) & ~((vm_address_t)pageSize - 1);
+        kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, FALSE,
+                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        if (kr != KERN_SUCCESS) {
+            NSLog(@"[Pad-TOUCH] vm_protect failed: %d", kr);
+            continue;
+        }
+        *slot = (uintptr_t)&PadHookSDLIsJoystickVirtual;
+        __sync_synchronize();
+        vm_protect(mach_task_self(), page, pageSize, FALSE, VM_PROT_READ);
+        __atomic_store_n(&gTouchUIHookInstalled, 1, __ATOMIC_RELEASE);
+        NSLog(@"[Pad-TOUCH] patched gtaiv SDL_IsJoystickVirtual; native touch UI will stay visible");
+        return YES;
+    }
+    return NO;
+}
+
+static void PadInspectTouchUIImage(const struct mach_header *header, intptr_t slide) {
+    if (!header || header->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
+    const struct load_command *cmd = (const struct load_command *)((const uint8_t *)mh + sizeof(*mh));
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    const struct segment_command_64 *segments[128];
+    uint32_t segmentCount = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (cmd->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)cmd;
+        else if (cmd->cmd == LC_DYSYMTAB) dysymtab = (const struct dysymtab_command *)cmd;
+        else if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+            if (segmentCount < 128) segments[segmentCount++] = seg;
+        }
+        cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+    if (!symtab || !dysymtab || !linkedit) return;
+    uintptr_t linkeditBase = (uintptr_t)(slide + linkedit->vmaddr - linkedit->fileoff);
+    for (uint32_t s = 0; s < segmentCount; s++) {
+        const struct segment_command_64 *seg = segments[s];
+        if (strcmp(seg->segname, "__DATA_CONST") != 0 && strcmp(seg->segname, "__DATA") != 0) continue;
+        const struct section_64 *sect = (const struct section_64 *)((const uint8_t *)seg + sizeof(*seg));
+        for (uint32_t j = 0; j < seg->nsects; j++)
+            PadPatchTouchUIImportSection(slide, &sect[j], symtab, dysymtab, linkeditBase);
+    }
+}
+
 static void PadImageAdded(const struct mach_header *header, intptr_t slide) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -220,18 +314,24 @@ static void PadImageAdded(const struct mach_header *header, intptr_t slide) {
         const char *name = _dyld_get_image_name(i);
         if (name && strstr(name, "librecomp_xinput.dylib")) {
             PadInspectImage(header, slide);
+        } else if (name) {
+            const char *base = strrchr(name, '/');
+            base = base ? base + 1 : name;
+            if (strcmp(base, "gtaiv") == 0) PadInspectTouchUIImage(header, slide);
         }
         return;
     }
 }
 
 static void PadInstallSDLButtonHook(void) {
-    if (__atomic_load_n(&gDpadHookInstalled, __ATOMIC_ACQUIRE)) return;
     // Registering this callback also visits images already loaded by dyld.
     if (!__atomic_exchange_n(&gDpadHookCallbackRegistered, 1, __ATOMIC_ACQ_REL))
         _dyld_register_func_for_add_image(PadImageAdded);
     if (!__atomic_load_n(&gDpadHookLogOnce, __ATOMIC_RELAXED)) {
-        NSLog(@"[Pad-HOOK] waiting for librecomp_xinput SDL_GetGamepadButton import");
+        if (!__atomic_load_n(&gDpadHookInstalled, __ATOMIC_ACQUIRE))
+            NSLog(@"[Pad-HOOK] waiting for librecomp_xinput SDL_GetGamepadButton import");
+        if (!__atomic_load_n(&gTouchUIHookInstalled, __ATOMIC_ACQUIRE))
+            NSLog(@"[Pad-TOUCH] waiting for gtaiv SDL_IsJoystickVirtual import");
         __atomic_store_n(&gDpadHookLogOnce, 1, __ATOMIC_RELAXED);
     }
 }
@@ -252,6 +352,10 @@ static void PadSetButtonForOwner(PadItem *owner, NSString *key, BOOL down) {
 
     if (PadIsDpadKey(key)) {
         PadUpdateDpad();
+        return;
+    }
+    if ([key isEqualToString:@"L"]) {
+        __atomic_store_n(&gL3Pressed, (owners.allObjects.count ? 1 : 0), __ATOMIC_RELEASE);
         return;
     }
     NSString *element = ButtonElementForKey(key);
@@ -305,6 +409,8 @@ static void PadResendInputs(void) {
         else
             PadVCSetPosition(gVC, CGPointZero, GCInputRightThumbstick);
     }
+    // L3 is supplied by the SDL_GetGamepadButton hook, not GCVirtualController.
+    __atomic_store_n(&gL3Pressed, (PadOwnersForKey(@"L").allObjects.count ? 1 : 0), __ATOMIC_RELEASE);
     PadUpdateDpad();
 }
 
@@ -313,6 +419,7 @@ static void PadForceReleaseAll(void) {
     [gButtonOwners removeAllObjects];
     [gStickOwners removeAllObjects];
     [gStickPositions removeAllObjects];
+    __atomic_store_n(&gL3Pressed, 0, __ATOMIC_RELEASE);
     if (gVC && gVCConnected && gVC.controller) {
         PadVCSetPosition(gVC, CGPointZero, GCInputLeftThumbstick);
         PadVCSetPosition(gVC, CGPointZero, GCInputRightThumbstick);
@@ -325,14 +432,14 @@ static void PadForceReleaseAll(void) {
 }
 
 static NSArray<NSString *> *AllKeys(void) {
-    return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2",
+    return @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"L2", @"R2", @"L",
              @"UP", @"DOWN", @"LEFT", @"RIGHT", @"LS", @"RS", @"START"];
 }
 
 static NSString *PadLabel(NSString *k) {
     static NSDictionary *m;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ m = @{@"START":@"START", @"UP":@"▲", @"DOWN":@"▼", @"LEFT":@"◀", @"RIGHT":@"▶"}; });
+    dispatch_once(&once, ^{ m = @{@"START":@"START", @"L":@"L3", @"UP":@"▲", @"DOWN":@"▼", @"LEFT":@"◀", @"RIGHT":@"▶"}; });
     return m[k] ?: k;
 }
 
@@ -555,6 +662,7 @@ static NSString *PadLabel(NSString *k) {
     [self addKey:@"L2" fx:0.06 fy:0.10 size:54 alpha:0.6]; [self addKey:@"L1" fx:0.06 fy:0.25 size:54 alpha:0.6];
     [self addKey:@"R2" fx:0.94 fy:0.10 size:54 alpha:0.6]; [self addKey:@"R1" fx:0.94 fy:0.25 size:54 alpha:0.6];
     [self addKey:@"START" fx:0.50 fy:0.10 size:58 alpha:0.72];
+    [self addKey:@"L" fx:0.50 fy:0.90 size:54 alpha:0.62];
     [self addKey:@"UP" fx:0.31 fy:0.61 size:48 alpha:0.62]; [self addKey:@"LEFT" fx:0.245 fy:0.75 size:48 alpha:0.62];
     [self addKey:@"RIGHT" fx:0.375 fy:0.75 size:48 alpha:0.62]; [self addKey:@"DOWN" fx:0.31 fy:0.89 size:48 alpha:0.62];
 }
@@ -566,6 +674,8 @@ static NSString *PadLabel(NSString *k) {
     if (!_items.count) { [self buildDefault]; return; }
     BOOL hasStart=NO; for (PadItem *it in _items) if ([it.key isEqualToString:@"START"]) { hasStart=YES; break; }
     if (!hasStart) [self addKey:@"START" fx:0.50 fy:0.10 size:58 alpha:0.72];
+    BOOL hasL3=NO; for (PadItem *it in _items) if ([it.key isEqualToString:@"L"]) { hasL3=YES; break; }
+    if (!hasL3) [self addKey:@"L" fx:0.50 fy:0.90 size:54 alpha:0.62];
     BOOL hasDpad=NO; for (PadItem *it in _items) if (PadIsDpadKey(it.key)) { hasDpad=YES; break; }
     if (!hasDpad) {
         [self addKey:@"UP" fx:0.31 fy:0.61 size:48 alpha:0.62]; [self addKey:@"LEFT" fx:0.245 fy:0.75 size:48 alpha:0.62];
