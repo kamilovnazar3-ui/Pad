@@ -266,6 +266,50 @@ static void PadRestoreNativeTouchView(void) {
     }
 }
 
+// Replace an imported function pointer without changing the page's original
+// protection. __DATA pages may be writable; forcing them to READ-only can
+// break unrelated runtime writes after the hook is installed.
+static BOOL PadReplaceImportPointer(uintptr_t *slot, uintptr_t replacement, NSString *tag) {
+    if (!slot || !replacement) return NO;
+
+    vm_size_t pageSize = (vm_size_t)vm_page_size;
+    vm_address_t page = ((vm_address_t)slot) & ~((vm_address_t)pageSize - 1);
+    vm_address_t regionAddress = page;
+    vm_size_t regionSize = 0;
+    vm_region_basic_info_data_64_t regionInfo;
+    mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t objectName = MACH_PORT_NULL;
+
+    kern_return_t kr = vm_region_64(mach_task_self(), &regionAddress, &regionSize,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_64_t)&regionInfo,
+                                    &infoCount, &objectName);
+    if (objectName != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), objectName);
+    if (kr != KERN_SUCCESS || page < regionAddress ||
+        page + pageSize > regionAddress + regionSize) {
+        NSLog(@"[Pad-HOOK] %@ vm_region failed/invalid: %d", tag, kr);
+        return NO;
+    }
+
+    vm_prot_t originalProtection = regionInfo.protection;
+    kr = vm_protect(mach_task_self(), page, pageSize, FALSE,
+                    originalProtection | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        NSLog(@"[Pad-HOOK] %@ vm_protect writable failed: %d", tag, kr);
+        return NO;
+    }
+
+    *slot = replacement;
+    __sync_synchronize();
+
+    kr = vm_protect(mach_task_self(), page, pageSize, FALSE, originalProtection);
+    if (kr != KERN_SUCCESS) {
+        NSLog(@"[Pad-HOOK] %@ restore protection failed: %d", tag, kr);
+        return NO;
+    }
+    return YES;
+}
+
 static BOOL PadPatchImportSection(const struct mach_header_64 *mh, intptr_t slide,
                                   const struct segment_command_64 *seg,
                                   const struct section_64 *sect,
@@ -304,17 +348,8 @@ static BOOL PadPatchImportSection(const struct mach_header_64 *mh, intptr_t slid
         }
         if (!gOriginalSDLGetGamepadButton) continue;
 
-        vm_size_t pageSize = (vm_size_t)vm_page_size;
-        vm_address_t page = ((vm_address_t)slot) & ~((vm_address_t)pageSize - 1);
-        kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, FALSE,
-                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-        if (kr != KERN_SUCCESS) {
-            NSLog(@"[Pad-HOOK] vm_protect failed: %d", kr);
+        if (!PadReplaceImportPointer(slot, (uintptr_t)&PadHookSDLGetGamepadButton, @"SDL_GetGamepadButton"))
             continue;
-        }
-        *slot = (uintptr_t)&PadHookSDLGetGamepadButton;
-        __sync_synchronize();
-        vm_protect(mach_task_self(), page, pageSize, FALSE, VM_PROT_READ);
         __atomic_store_n(&gDpadHookInstalled, 1, __ATOMIC_RELEASE);
         patched = YES;
         NSLog(@"[Pad-HOOK] patched SDL_GetGamepadButton import in XInput bridge");
@@ -387,17 +422,8 @@ static BOOL PadPatchTouchUIImportSection(intptr_t slide,
             __atomic_store_n(&gTouchUIHookInstalled, 1, __ATOMIC_RELEASE);
             return YES;
         }
-        vm_size_t pageSize = (vm_size_t)vm_page_size;
-        vm_address_t page = ((vm_address_t)slot) & ~((vm_address_t)pageSize - 1);
-        kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, FALSE,
-                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-        if (kr != KERN_SUCCESS) {
-            NSLog(@"[Pad-TOUCH] vm_protect failed: %d", kr);
+        if (!PadReplaceImportPointer(slot, (uintptr_t)&PadHookSDLIsJoystickVirtual, @"SDL_IsJoystickVirtual"))
             continue;
-        }
-        *slot = (uintptr_t)&PadHookSDLIsJoystickVirtual;
-        __sync_synchronize();
-        vm_protect(mach_task_self(), page, pageSize, FALSE, VM_PROT_READ);
         __atomic_store_n(&gTouchUIHookInstalled, 1, __ATOMIC_RELEASE);
         NSLog(@"[Pad-TOUCH] patched gtaiv SDL_IsJoystickVirtual; native touch UI will stay visible");
         return YES;
