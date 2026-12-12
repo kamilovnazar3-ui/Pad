@@ -1,12 +1,61 @@
 name: Build VirtualPad Dylib
-on: [push, workflow_dispatch]
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - run: clang -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework Foundation -framework UIKit -framework CoreGraphics -weak_framework GameController Tweak.m -o VirtualPad.dylib
-      - uses: actions/upload-artifact@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select iPhoneOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK_PATH=$SDK_PATH" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compile ARM64 dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -dynamiclib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -weak_framework GameController \
+            Tweak.m \
+            -o VirtualPad.dylib
+
+      - name: Verify binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s VirtualPad.dylib
+          file VirtualPad.dylib
+          lipo -info VirtualPad.dylib
+          otool -hv VirtualPad.dylib
+          shasum -a 256 VirtualPad.dylib
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
           name: VirtualPad-dylib
           path: VirtualPad.dylib
+          if-no-files-found: error
+          retention-days: 14
